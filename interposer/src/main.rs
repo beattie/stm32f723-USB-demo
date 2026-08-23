@@ -425,10 +425,17 @@ async fn kbd_task(
                             DISPLAY_CHANNEL.send(DisplayCmd::WriteLine(28, s)).await;
                         }
                         if let Some(text) = eff.disp36 {
+                            // Line 1 (row 36)
                             let mut s: heapless::String<26> = heapless::String::new();
                             let n = text.len().min(21);
                             write!(s, "{:<21}", &text[..n]).ok();
                             DISPLAY_CHANNEL.send(DisplayCmd::WriteLine(36, s)).await;
+                            // Line 2 (row 44) — overflow or blank to clear stale text
+                            let mut s: heapless::String<26> = heapless::String::new();
+                            let rest = if text.len() > 21 { &text[21..] } else { "" };
+                            let n = rest.len().min(21);
+                            write!(s, "{:<21}", &rest[..n]).ok();
+                            DISPLAY_CHANNEL.send(DisplayCmd::WriteLine(44, s)).await;
                         }
                     }
                 }
