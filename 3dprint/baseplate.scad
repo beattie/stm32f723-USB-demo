@@ -50,7 +50,7 @@ module standoff(x, y) {
 			difference() {
         		cylinder(h=standoff_h, d=standoff_d, $fn=36);
         		translate([0, 0, 0])
-            		cylinder(h=pin_h + standoff_h, d=pin_d, $fn=36);
+            		cylinder(h=pin_h + standoff_h, d=pin_d-0.5, $fn=36);
 			}
 		}
     }
@@ -94,13 +94,13 @@ module display()
 			translate([0, 0, plate_thick]) difference() {
 				union() {
 					translate([0, extension_l - display_t - 8, 0])
-							cube([5, display_t + 8, display_h + 3]);
-					translate([extension_w - 5,
+							cube([4.5, display_t + 8, display_h + 4]);
+					translate([extension_w - 4.5,
 							extension_l - display_t - 8, 0])
-						cube([5, display_t + 8, display_h + 3]);
+						cube([4.5, display_t + 8, display_h + 4]);
 				}
-				translate([2.75, extension_l - 9, 0])
-					cube([display_w+0.5, display_t + 0.5, display_h+5]);
+				translate([3, extension_l - 9, 0])
+					cube([display_w, display_t + 0.5, display_h+5]);
 			}
 		}
 	}
