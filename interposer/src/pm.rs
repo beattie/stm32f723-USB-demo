@@ -1,4 +1,5 @@
 use core::num::NonZeroU8;
+use crate::sd_mgr::{cred_count, get_cred};
 
 // HID keycodes
 const HID_SCROLL_LOCK: u8 = 0x47;
@@ -12,47 +13,7 @@ pub const HID_SPACE:   u8 = 0x2C;   // space     — used by kbd_task for erase
 // Left Shift modifier byte
 const MOD_LSHIFT: u8 = 0x02;
 
-// ── Credentials ──────────────────────────────────────────────────────────────
-
-pub struct Credential {
-    pub display:  &'static str,  // shown on device display
-    pub send:     &'static str,  // typed to host ("" = skip label step)
-    pub username: &'static str,
-    pub password: &'static str,
-}
-
-pub const CREDENTIALS: &[Credential] = &[
-    Credential {
-        display:  "github.com",
-        send:     "github.com",
-        username: "beattie",
-        password: "test1234",
-    },
-    Credential {
-        display:  "gmail.com",
-        send:     "gmail.com",
-        username: "beattie@gmail.com",
-        password: "test5678",
-    },
-    Credential {
-        display:  "no-label site",
-        send:     "",
-        username: "bob",
-        password: "secret",
-    },
-    Credential {
-        display:    "https://accounts.google.com",
-        send:       "accounts.google.com",
-        username:   "brian@brian-beattie.com",
-        password:   "none",
-    },
-    Credential {
-        display:    "https://accounts.google.com",
-        send:       "accounts.google.com",
-        username:   "brian.beattie.5522@gmail.com",
-        password:   "none",
-    },
-];
+// ── Credentials — loaded from CRED.TXT on SD card (see sd_mgr) ──────────────
 
 // ── Mode ─────────────────────────────────────────────────────────────────────
 
@@ -107,23 +68,24 @@ pub struct PmState {
 /// If send is empty, skips PmSelect and goes straight to PmTypeUser (typing username).
 /// Returns the new mode and the effect to execute.
 fn navigate_to(c: usize, erase: usize) -> (Mode, PmEffect) {
-    if CREDENTIALS[c].send.is_empty() {
+    let cred = get_cred(c).unwrap();
+    if cred.label.is_empty() {
         let mode = Mode::PmTypeUser(c);
         (mode, PmEffect {
             forward: false, erase,
-            text:     CREDENTIALS[c].username,
+            text:     cred.username.as_str(),
             send_key: None,
             disp28:   Some(mode.label()),
-            disp36:   Some(CREDENTIALS[c].display),
+            disp36:   Some(cred.display.as_str()),
         })
     } else {
         let mode = Mode::PmSelect(c);
         (mode, PmEffect {
             forward: false, erase,
-            text:     CREDENTIALS[c].send,
+            text:     cred.label.as_str(),
             send_key: None,
             disp28:   Some(mode.label()),
-            disp36:   Some(CREDENTIALS[c].display),
+            disp36:   Some(cred.display.as_str()),
         })
     }
 }
@@ -145,7 +107,7 @@ impl PmState {
 
             // ── PASSTHROUGH ──────────────────────────────────────────────────
             Mode::Passthrough => {
-                if key(HID_SCROLL_LOCK) && !CREDENTIALS.is_empty() {
+                if key(HID_SCROLL_LOCK) && cred_count() > 0 {
                     let (mode, eff) = navigate_to(0, 0);
                     self.mode = mode;
                     return eff;
@@ -158,7 +120,7 @@ impl PmState {
             Mode::PmSelect(cursor) => {
                 if key(HID_SCROLL_LOCK) {
                     // Cancel: erase site label, return to Passthrough
-                    let erase = CREDENTIALS[cursor].send.len();
+                    let erase = get_cred(cursor).map_or(0, |e| e.label.len());
                     self.mode = Mode::Passthrough;
                     return PmEffect {
                         forward: false, erase, text: "",
@@ -168,27 +130,27 @@ impl PmState {
                     };
                 }
                 if key(HID_UP) && cursor > 0 {
-                    let erase = CREDENTIALS[cursor].send.len();
+                    let erase = get_cred(cursor).map_or(0, |e| e.label.len());
                     let (mode, eff) = navigate_to(cursor - 1, erase);
                     self.mode = mode;
                     return eff;
                 }
-                if key(HID_DOWN) && cursor + 1 < CREDENTIALS.len() {
-                    let erase = CREDENTIALS[cursor].send.len();
+                if key(HID_DOWN) && cursor + 1 < cred_count() {
+                    let erase = get_cred(cursor).map_or(0, |e| e.label.len());
                     let (mode, eff) = navigate_to(cursor + 1, erase);
                     self.mode = mode;
                     return eff;
                 }
                 if advance {
                     // Select: erase site label, type username
-                    let erase = CREDENTIALS[cursor].send.len();
+                    let erase = get_cred(cursor).map_or(0, |e| e.label.len());
                     self.mode = Mode::PmTypeUser(cursor);
                     return PmEffect {
                         forward: false, erase,
-                        text:     CREDENTIALS[cursor].username,
+                        text:     get_cred(cursor).map_or("", |e| e.username.as_str()),
                         send_key: None,
                         disp28:   Some(self.mode.label()),
-                        disp36:   Some(CREDENTIALS[cursor].display),
+                        disp36:   Some(get_cred(cursor).map_or("", |e| e.display.as_str())),
                     };
                 }
                 PmEffect::swallow()
@@ -199,7 +161,7 @@ impl PmState {
             Mode::PmTypeUser(cursor) => {
                 if key(HID_SCROLL_LOCK) {
                     // Cancel: erase username, return to Passthrough
-                    let erase = CREDENTIALS[cursor].username.len();
+                    let erase = get_cred(cursor).map_or(0, |e| e.username.len());
                     self.mode = Mode::Passthrough;
                     return PmEffect {
                         forward: false, erase, text: "",
@@ -209,13 +171,13 @@ impl PmState {
                     };
                 }
                 if key(HID_UP) && cursor > 0 {
-                    let erase = CREDENTIALS[cursor].username.len();
+                    let erase = get_cred(cursor).map_or(0, |e| e.username.len());
                     let (mode, eff) = navigate_to(cursor - 1, erase);
                     self.mode = mode;
                     return eff;
                 }
-                if key(HID_DOWN) && cursor + 1 < CREDENTIALS.len() {
-                    let erase = CREDENTIALS[cursor].username.len();
+                if key(HID_DOWN) && cursor + 1 < cred_count() {
+                    let erase = get_cred(cursor).map_or(0, |e| e.username.len());
                     let (mode, eff) = navigate_to(cursor + 1, erase);
                     self.mode = mode;
                     return eff;
@@ -227,7 +189,7 @@ impl PmState {
                         forward: false, erase: 0, text: "",
                         send_key: Some(send_key),
                         disp28: Some(self.mode.label()),
-                        disp36: Some(CREDENTIALS[cursor].display),
+                        disp36: Some(get_cred(cursor).map_or("", |e| e.display.as_str())),
                     };
                 }
                 PmEffect::swallow()
@@ -251,7 +213,7 @@ impl PmState {
                     self.mode = Mode::Passthrough;
                     return PmEffect {
                         forward: false, erase: 0,
-                        text:     CREDENTIALS[cursor].password,
+                        text:     get_cred(cursor).map_or("", |e| e.password.as_str()),
                         send_key: Some(send_key),
                         disp28:   Some(self.mode.label()),
                         disp36:   Some(""),

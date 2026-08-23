@@ -29,6 +29,50 @@ static CAPACITY_SECTORS:  AtomicU32  = AtomicU32::new(0);
 
 static SECTOR_BUF: Mutex<CriticalSectionRawMutex, [u8; 512]> = Mutex::new([0u8; 512]);
 
+// ── Credential storage ────────────────────────────────────────────────────────
+
+const MAX_CREDS: usize = 16;
+
+pub struct CredEntry {
+    pub display:  HString<64>,
+    pub label:    HString<64>,
+    pub username: HString<64>,
+    pub password: HString<64>,
+}
+
+const EMPTY_CRED: CredEntry = CredEntry {
+    display:  HString::new(),
+    label:    HString::new(),
+    username: HString::new(),
+    password: HString::new(),
+};
+
+// Written once by sd_task before CREDS_READY is set (Release ordering).
+// Read-only after that; single-core, no data races.
+// Explicit list (not [EMPTY_CRED; N]) because heapless::String is not Copy.
+static mut CRED_DATA: [CredEntry; MAX_CREDS] = [
+    EMPTY_CRED, EMPTY_CRED, EMPTY_CRED, EMPTY_CRED,
+    EMPTY_CRED, EMPTY_CRED, EMPTY_CRED, EMPTY_CRED,
+    EMPTY_CRED, EMPTY_CRED, EMPTY_CRED, EMPTY_CRED,
+    EMPTY_CRED, EMPTY_CRED, EMPTY_CRED, EMPTY_CRED,
+];
+static CRED_COUNT: AtomicU32 = AtomicU32::new(0);
+pub static CREDS_READY: AtomicBool = AtomicBool::new(false);
+
+pub fn cred_count() -> usize {
+    CRED_COUNT.load(Ordering::Acquire) as usize
+}
+
+/// Returns a reference to credential `i`, or None if out of range.
+/// Safety: written once before CREDS_READY (Release), read after (Acquire); single-core.
+pub fn get_cred(i: usize) -> Option<&'static CredEntry> {
+    if i < cred_count() {
+        Some(unsafe { &CRED_DATA[i] })
+    } else {
+        None
+    }
+}
+
 // ── MSC request / response ────────────────────────────────────────────────────
 
 pub enum MscReq  { Read(u32), Write(u32) }
@@ -114,6 +158,7 @@ pub async fn sd_task(
         CARD_PRESENT.store(true, Ordering::Relaxed);
         info!("SD: {} sectors ready", sectors);
         fat_list_root(&mut dev).await;
+        load_credentials(&mut dev).await;
 
         // ── Phase 3: service requests until card removed ──────────────────────
         loop {
@@ -298,4 +343,170 @@ pub async fn fat_list_root<'a, 'b, T: Addressable>(dev: &mut StorageDevice<'a, '
         }
     }
     info!("FAT: listing done");
+}
+
+// ── Credential file loader ────────────────────────────────────────────────────
+
+/// Search the FAT root directory for a file matching `name8` + `ext3` (uppercase,
+/// space-padded to 8 and 3 bytes) and read its entire content into `buf`.
+/// Returns the number of bytes read on success.
+async fn fat_find_and_read_file<'a, 'b, T: Addressable>(
+    dev:   &mut StorageDevice<'a, 'b, T>,
+    name8: &[u8; 8],
+    ext3:  &[u8; 3],
+    buf:   &mut [u8; 4096],
+) -> Option<usize> {
+    // ── MBR ──────────────────────────────────────────────────────────────────
+    let mbr = fat_sector(dev, 0).await?;
+    if mbr[510] != 0x55 || mbr[511] != 0xAA { return None; }
+    let part_start = u32::from_le_bytes(mbr[454..458].try_into().unwrap());
+
+    // ── BPB ──────────────────────────────────────────────────────────────────
+    let bpb = fat_sector(dev, part_start).await?;
+    let spc          = bpb[13] as u32;
+    let reserved     = u16::from_le_bytes(bpb[14..16].try_into().unwrap()) as u32;
+    let num_fats     = bpb[16] as u32;
+    let root_entries = u16::from_le_bytes(bpb[17..19].try_into().unwrap()) as u32;
+    let fat16_size   = u16::from_le_bytes(bpb[22..24].try_into().unwrap()) as u32;
+    let fat32_size   = u32::from_le_bytes(bpb[36..40].try_into().unwrap());
+    let root_cluster = u32::from_le_bytes(bpb[44..48].try_into().unwrap());
+    let fat_size     = if fat16_size != 0 { fat16_size } else { fat32_size };
+    let is_fat32     = root_entries == 0;
+
+    let fat_start  = part_start + reserved;
+    let root_start = fat_start + num_fats * fat_size;
+    let root_sectors = (root_entries * 32 + 511) / 512;
+    let data_start = root_start + if is_fat32 { 0 } else { root_sectors };
+
+    // ── Search root directory ─────────────────────────────────────────────────
+    let (mut dir_cluster, is_fixed) = if is_fat32 {
+        (root_cluster, false)
+    } else {
+        (0u32, true)
+    };
+
+    let (first_cluster, file_size) = 'find: loop {
+        let (lba0, count) = if is_fixed {
+            (root_start, root_sectors)
+        } else {
+            (data_start + (dir_cluster - 2) * spc, spc)
+        };
+        for s in 0..count {
+            let sec = fat_sector(dev, lba0 + s).await?;
+            for e in sec.chunks_exact(32) {
+                if e[0] == 0x00 { return None; }           // end of directory
+                if e[0] == 0xE5 { continue; }              // deleted
+                if e[11] & 0x0F == 0x0F { continue; }     // LFN entry
+                if e[11] & 0x08 != 0    { continue; }     // volume label
+                if &e[0..8] == name8 && &e[8..11] == ext3 {
+                    let fc = (e[26] as u32) | ((e[27] as u32) << 8)
+                           | ((e[20] as u32) << 16) | ((e[21] as u32) << 24);
+                    let sz = u32::from_le_bytes(e[28..32].try_into().unwrap()) as usize;
+                    break 'find (fc, sz);
+                }
+            }
+        }
+        if is_fixed { return None; }
+        dir_cluster = fat_next_cluster(dev, fat_start, is_fat32, dir_cluster).await?;
+    };
+
+    // ── Read file sectors following the cluster chain ─────────────────────────
+    let mut written = 0usize;
+    let mut cluster = first_cluster;
+    'read: loop {
+        let lba0 = data_start + (cluster - 2) * spc;
+        for s in 0..spc {
+            if written >= file_size || written >= buf.len() { break 'read; }
+            let sec = match fat_sector(dev, lba0 + s).await {
+                Some(s) => s,
+                None    => break 'read,
+            };
+            let n = (file_size - written).min(512).min(buf.len() - written);
+            buf[written..written + n].copy_from_slice(&sec[..n]);
+            written += n;
+        }
+        match fat_next_cluster(dev, fat_start, is_fat32, cluster).await {
+            Some(c) => cluster = c,
+            None    => break,
+        }
+    }
+    Some(written)
+}
+
+fn strip_quotes(s: &str) -> &str {
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        &s[1..s.len() - 1]
+    } else {
+        s
+    }
+}
+
+fn set_field(field: &mut HString<64>, val: &str) {
+    *field = HString::new();
+    let v = strip_quotes(val);
+    let s = if v.len() <= 64 { v } else { &v[..64] };
+    let _ = field.push_str(s);
+}
+
+/// Parse an IPCRED-format credential file into CRED_DATA.
+fn parse_cred_file(data: &[u8]) {
+    let text = match core::str::from_utf8(data) {
+        Ok(s)  => s,
+        Err(_) => { info!("CRED: file is not valid UTF-8"); return; }
+    };
+
+    let mut lines = text.lines();
+    if lines.next().map(|l| l.trim()) != Some("IPCRED") {
+        info!("CRED: missing magic line");
+        return;
+    }
+
+    // Safety: single-core; we are the only writer; CREDS_READY not yet set.
+    let store = unsafe { &mut *core::ptr::addr_of_mut!(CRED_DATA) };
+    let mut count = 0usize;
+
+    for line in lines {
+        let line = line.trim();
+        if line.is_empty() { continue; }
+
+        if let Some(inner) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            if count >= MAX_CREDS { break; }
+            store[count] = EMPTY_CRED;
+            let s = if inner.len() <= 64 { inner } else { &inner[..64] };
+            let _ = store[count].display.push_str(s);
+            count += 1;
+            continue;
+        }
+
+        if count == 0 { continue; }   // keys before first section — ignore
+        let entry = &mut store[count - 1];
+
+        if let Some(val) = line.strip_prefix("label=") {
+            set_field(&mut entry.label, val);
+        } else if let Some(val) = line.strip_prefix("username=") {
+            set_field(&mut entry.username, val);
+        } else if let Some(val) = line.strip_prefix("password=") {
+            set_field(&mut entry.password, val);
+        }
+        // All other keys (comments=, etc.) are silently ignored.
+    }
+
+    CRED_COUNT.store(count as u32, Ordering::Release);
+    CREDS_READY.store(true, Ordering::Release);
+    info!("CRED: loaded {} credentials", count);
+}
+
+async fn load_credentials<'a, 'b, T: Addressable>(dev: &mut StorageDevice<'a, 'b, T>) {
+    static mut FILE_BUF: [u8; 4096] = [0u8; 4096];
+    // Safety: called once from sd_task per card insertion; no concurrent access.
+    let buf = unsafe { &mut *core::ptr::addr_of_mut!(FILE_BUF) };
+
+    // FAT 8.3: "CRED    " + "TXT"
+    match fat_find_and_read_file(dev, b"CRED    ", b"TXT", buf).await {
+        Some(n) => {
+            info!("CRED: read {} bytes from CRED.TXT", n);
+            parse_cred_file(&buf[..n]);
+        }
+        None => info!("CRED: CRED.TXT not found on card"),
+    }
 }

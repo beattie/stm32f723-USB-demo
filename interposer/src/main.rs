@@ -93,6 +93,7 @@ type HsDriver = UsbDriver<'static, embassy_stm32::peripherals::USB_OTG_HS>;
 
 static HW_VERSION: AtomicU8 = AtomicU8::new(0);
 
+#[allow(dead_code)]
 enum DisplayCmd {
     WriteLine(u8, heapless::String<26>),    // row, text
     Clear,
