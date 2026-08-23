@@ -3,6 +3,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use defmt::info;
+use heapless::String as HString;
 use embassy_futures::select::{select, Either};
 use embassy_stm32::gpio::{Input, Pull};
 use embassy_stm32::sdmmc::{Config as SdmmcConfig, Sdmmc};
@@ -112,6 +113,7 @@ pub async fn sd_task(
         CAPACITY_SECTORS.store(sectors, Ordering::Relaxed);
         CARD_PRESENT.store(true, Ordering::Relaxed);
         info!("SD: {} sectors ready", sectors);
+        fat_list_root(&mut dev).await;
 
         // ── Phase 3: service requests until card removed ──────────────────────
         loop {
@@ -156,4 +158,144 @@ fn respond_fail(req: MscReq) {
         MscReq::Read(_)  => MSC_RESP.signal(MscResp::Read(false)),
         MscReq::Write(_) => MSC_RESP.signal(MscResp::Write(false)),
     }
+}
+
+// ── Minimal async FAT reader ──────────────────────────────────────────────────
+// Read a sector from the SD card, converting DataBlock ([u32;128]) → [u8;512].
+
+async fn fat_sector<'a, 'b, T: Addressable>(
+    dev: &mut StorageDevice<'a, 'b, T>,
+    lba: u32,
+) -> Option<[u8; 512]> {
+    let mut block = DataBlock::new();
+    dev.read_block(lba, &mut block).await.ok()?;
+    let mut buf = [0u8; 512];
+    for (i, &w) in block.0.iter().enumerate() {
+        buf[i*4..i*4+4].copy_from_slice(&w.to_le_bytes());
+    }
+    Some(buf)
+}
+
+/// Follow one step in the FAT cluster chain; returns None at end-of-chain.
+async fn fat_next_cluster<'a, 'b, T: Addressable>(
+    dev: &mut StorageDevice<'a, 'b, T>,
+    fat_start: u32,
+    is_fat32: bool,
+    cluster: u32,
+) -> Option<u32> {
+    let off  = cluster as usize * if is_fat32 { 4 } else { 2 };
+    let fsec = fat_start + (off / 512) as u32;
+    let fbyt = off % 512;
+    let fs   = fat_sector(dev, fsec).await?;
+    let next = if is_fat32 {
+        u32::from_le_bytes(fs[fbyt..fbyt+4].try_into().unwrap()) & 0x0FFF_FFFF
+    } else {
+        u16::from_le_bytes(fs[fbyt..fbyt+2].try_into().unwrap()) as u32
+    };
+    let eoc = if is_fat32 { 0x0FFF_FFF8u32 } else { 0xFFF8u32 };
+    if next >= eoc { None } else { Some(next) }
+}
+
+/// Parse MBR + BPB, then log every short-name directory entry in the root.
+/// Called once after card init to prove FAT reading works.
+pub async fn fat_list_root<'a, 'b, T: Addressable>(dev: &mut StorageDevice<'a, 'b, T>) {
+    // ── MBR ──────────────────────────────────────────────────────────────────
+    let mbr = match fat_sector(dev, 0).await {
+        Some(s) => s,
+        None => { info!("FAT: sector 0 read failed"); return; }
+    };
+    if mbr[510] != 0x55 || mbr[511] != 0xAA {
+        info!("FAT: no MBR signature");
+        return;
+    }
+    let part_start = u32::from_le_bytes(mbr[454..458].try_into().unwrap());
+
+    // ── BPB ──────────────────────────────────────────────────────────────────
+    let bpb = match fat_sector(dev, part_start).await {
+        Some(s) => s,
+        None => { info!("FAT: BPB read failed"); return; }
+    };
+    let spc          = bpb[13] as u32;
+    let reserved     = u16::from_le_bytes(bpb[14..16].try_into().unwrap()) as u32;
+    let num_fats     = bpb[16] as u32;
+    let root_entries = u16::from_le_bytes(bpb[17..19].try_into().unwrap()) as u32;
+    let fat16_size   = u16::from_le_bytes(bpb[22..24].try_into().unwrap()) as u32;
+    let fat32_size   = u32::from_le_bytes(bpb[36..40].try_into().unwrap());
+    let root_cluster = u32::from_le_bytes(bpb[44..48].try_into().unwrap());
+    let fat_size     = if fat16_size != 0 { fat16_size } else { fat32_size };
+    let is_fat32     = root_entries == 0;
+
+    let fat_start    = part_start + reserved;
+    let root_start   = fat_start + num_fats * fat_size;
+    let root_sectors = (root_entries * 32 + 511) / 512;
+    let data_start   = root_start + if is_fat32 { 0 } else { root_sectors };
+
+    info!("FAT: {} part={} spc={} data_start={}",
+          if is_fat32 { "FAT32" } else { "FAT16" }, part_start, spc, data_start);
+
+    // ── Root directory ────────────────────────────────────────────────────────
+    let (mut cluster, is_fixed) = if is_fat32 {
+        (root_cluster, false)
+    } else {
+        (0u32, true)
+    };
+
+    'dir: loop {
+        let (lba0, count) = if is_fixed {
+            (root_start, root_sectors)
+        } else {
+            (data_start + (cluster - 2) * spc, spc)
+        };
+
+        for s in 0..count {
+            let sec = match fat_sector(dev, lba0 + s).await {
+                Some(s) => s,
+                None    => break 'dir,
+            };
+            for e in sec.chunks_exact(32) {
+                if e[0] == 0x00 { break 'dir; }           // no more entries
+                if e[0] == 0xE5 { continue; }             // deleted
+                if e[11] & 0x0F == 0x0F { continue; }     // LFN entry
+                if e[11] & 0x08 != 0    { continue; }     // volume label
+                let size = u32::from_le_bytes(e[28..32].try_into().unwrap());
+                let attr = e[11];
+                // Build trimmed 8.3 name for logging
+                let mut dname: HString<16> = HString::new();
+                for &b in &e[0..8] {
+                    let _ = dname.push(if b.is_ascii_graphic() || b == b' ' { b as char } else { '?' });
+                }
+                while dname.as_str().ends_with(' ') { dname.pop(); }
+                if e[8..11].iter().any(|&b| b != b' ') {
+                    let _ = dname.push('.');
+                    for &b in &e[8..11] {
+                        let _ = dname.push(if b.is_ascii_graphic() || b == b' ' { b as char } else { '?' });
+                    }
+                    while dname.as_str().ends_with(' ') { dname.pop(); }
+                }
+                info!("FAT: {} attr={:x} size={}", dname.as_str(), attr, size);
+                // Read and log first sector of regular files
+                if attr & 0x10 == 0 && size > 0 {
+                    let first_cluster = (e[26] as u32) | ((e[27] as u32) << 8)
+                                      | ((e[20] as u32) << 16) | ((e[21] as u32) << 24);
+                    let file_lba = data_start + (first_cluster - 2) * spc;
+                    if let Some(fdata) = fat_sector(dev, file_lba).await {
+                        let n = (size as usize).min(512);
+                        match core::str::from_utf8(&fdata[..n]) {
+                            Ok(s)  => info!("  -> {}", s),
+                            Err(_) => info!("  -> {} bytes (binary)", n),
+                        }
+                    }
+                }
+            }
+        }
+
+        if is_fixed { break; }
+
+        // Follow cluster chain
+        match fat_next_cluster(dev, fat_start, is_fat32, cluster).await {
+            Some(next) => cluster = next,
+            None       => break,
+        }
+    }
+    info!("FAT: listing done");
 }
