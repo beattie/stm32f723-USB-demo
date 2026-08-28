@@ -33,44 +33,51 @@ static SECTOR_BUF: Mutex<CriticalSectionRawMutex, [u8; 512]> = Mutex::new([0u8; 
 
 const MAX_CREDS: usize = 16;
 
-pub struct CredEntry {
-    pub display:  HString<64>,
-    pub label:    HString<64>,
-    pub username: HString<64>,
-    pub password: HString<64>,
+pub struct CredRef {
+    pub display:  &'static str,
+    pub label:    &'static str,
+    pub username: &'static str,
+    pub password: &'static str,
 }
 
-const EMPTY_CRED: CredEntry = CredEntry {
-    display:  HString::new(),
-    label:    HString::new(),
-    username: HString::new(),
-    password: HString::new(),
+#[derive(Copy, Clone)]
+struct CredBounds {
+    display:  (u16, u16),
+    label:    (u16, u16),
+    username: (u16, u16),
+    password: (u16, u16),
+}
+
+const EMPTY_BOUNDS: CredBounds = CredBounds {
+    display: (0, 0), label: (0, 0), username: (0, 0), password: (0, 0),
 };
 
-// Written once by sd_task before CREDS_READY is set (Release ordering).
-// Read-only after that; single-core, no data races.
-// Explicit list (not [EMPTY_CRED; N]) because heapless::String is not Copy.
-static mut CRED_DATA: [CredEntry; MAX_CREDS] = [
-    EMPTY_CRED, EMPTY_CRED, EMPTY_CRED, EMPTY_CRED,
-    EMPTY_CRED, EMPTY_CRED, EMPTY_CRED, EMPTY_CRED,
-    EMPTY_CRED, EMPTY_CRED, EMPTY_CRED, EMPTY_CRED,
-    EMPTY_CRED, EMPTY_CRED, EMPTY_CRED, EMPTY_CRED,
-];
-static CRED_COUNT: AtomicU32 = AtomicU32::new(0);
-pub static CREDS_READY: AtomicBool = AtomicBool::new(false);
+static mut FILE_BUF:    [u8; 4096]              = [0u8; 4096];
+static mut CRED_BOUNDS: [CredBounds; MAX_CREDS] = [EMPTY_BOUNDS; MAX_CREDS];
+static     CRED_COUNT:  AtomicU32               = AtomicU32::new(0);
+pub static CREDS_READY: AtomicBool              = AtomicBool::new(false);
 
 pub fn cred_count() -> usize {
     CRED_COUNT.load(Ordering::Acquire) as usize
 }
 
-/// Returns a reference to credential `i`, or None if out of range.
-/// Safety: written once before CREDS_READY (Release), read after (Acquire); single-core.
-pub fn get_cred(i: usize) -> Option<&'static CredEntry> {
-    if i < cred_count() {
-        Some(unsafe { &CRED_DATA[i] })
-    } else {
-        None
+pub fn get_cred(i: usize) -> Option<CredRef> {
+    if i >= cred_count() { return None; }
+    let b = unsafe { (*core::ptr::addr_of!(CRED_BOUNDS))[i] };
+    fn s(r: (u16, u16)) -> &'static str {
+        if r.0 == r.1 { return ""; }
+        unsafe {
+            core::str::from_utf8_unchecked(
+                &(&(*core::ptr::addr_of!(FILE_BUF)))[r.0 as usize..r.1 as usize]
+            )
+        }
     }
+    Some(CredRef {
+        display:  s(b.display),
+        label:    s(b.label),
+        username: s(b.username),
+        password: s(b.password),
+    })
 }
 
 // ── MSC request / response ────────────────────────────────────────────────────
@@ -441,19 +448,14 @@ fn strip_quotes(s: &str) -> &str {
     }
 }
 
-fn set_field(field: &mut HString<64>, val: &str) {
-    *field = HString::new();
-    let v = strip_quotes(val);
-    let s = if v.len() <= 64 { v } else { &v[..64] };
-    let _ = field.push_str(s);
-}
-
 /// Parse an IPCRED-format credential file into CRED_DATA.
-fn parse_cred_file(data: &[u8]) {
-    let text = match core::str::from_utf8(data) {
+fn parse_cred_file(n: usize) {
+    let raw  = unsafe { &(&(*core::ptr::addr_of!(FILE_BUF)))[..n] };
+    let text = match core::str::from_utf8(raw) {
         Ok(s)  => s,
-        Err(_) => { info!("CRED: file is not valid UTF-8"); return; }
+        Err(_) => { info!("CRED: not valid UTF-8"); return; }
     };
+    let base = text.as_ptr() as usize;
 
     let mut lines = text.lines();
     if lines.next().map(|l| l.trim()) != Some("IPCRED") {
@@ -461,51 +463,58 @@ fn parse_cred_file(data: &[u8]) {
         return;
     }
 
-    // Safety: single-core; we are the only writer; CREDS_READY not yet set.
-    let store = unsafe { &mut *core::ptr::addr_of_mut!(CRED_DATA) };
-    let mut count = 0usize;
+    let store        = unsafe { &mut *core::ptr::addr_of_mut!(CRED_BOUNDS) };
+    let mut count    = 0usize;
+    let mut current  = EMPTY_BOUNDS;
+    let mut in_entry = false;
 
     for line in lines {
         let line = line.trim();
         if line.is_empty() { continue; }
 
         if let Some(inner) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            if in_entry { store[count - 1] = current; }
             if count >= MAX_CREDS { break; }
-            store[count] = EMPTY_CRED;
-            let s = if inner.len() <= 64 { inner } else { &inner[..64] };
-            let _ = store[count].display.push_str(s);
+            current = EMPTY_BOUNDS;
+            let s = inner.as_ptr() as usize - base;
+            current.display = (s as u16, (s + inner.len()) as u16);
             count += 1;
+            in_entry = true;
             continue;
         }
 
-        if count == 0 { continue; }   // keys before first section — ignore
-        let entry = &mut store[count - 1];
+        if !in_entry { continue; }
+
+        let mut set = |field: &mut (u16, u16), val: &str| {
+            let v = strip_quotes(val);
+            let s = v.as_ptr() as usize - base;
+            *field = (s as u16, (s + v.len()) as u16);
+        };
 
         if let Some(val) = line.strip_prefix("label=") {
-            set_field(&mut entry.label, val);
+            set(&mut current.label, val);
         } else if let Some(val) = line.strip_prefix("username=") {
-            set_field(&mut entry.username, val);
+            set(&mut current.username, val);
         } else if let Some(val) = line.strip_prefix("password=") {
-            set_field(&mut entry.password, val);
+            set(&mut current.password, val);
         }
-        // All other keys (comments=, etc.) are silently ignored.
     }
+
+    if in_entry && count > 0 { store[count - 1] = current; }
 
     CRED_COUNT.store(count as u32, Ordering::Release);
     CREDS_READY.store(true, Ordering::Release);
     info!("CRED: loaded {} credentials", count);
 }
 
-async fn load_credentials<'a, 'b, T: Addressable>(dev: &mut StorageDevice<'a, 'b, T>) {
-    static mut FILE_BUF: [u8; 4096] = [0u8; 4096];
-    // Safety: called once from sd_task per card insertion; no concurrent access.
+async fn load_credentials<'a, 'b, T: Addressable>(
+    dev: &mut StorageDevice<'a, 'b, T>)
+{
     let buf = unsafe { &mut *core::ptr::addr_of_mut!(FILE_BUF) };
-
-    // FAT 8.3: "CRED    " + "TXT"
     match fat_find_and_read_file(dev, b"CRED    ", b"TXT", buf).await {
         Some(n) => {
             info!("CRED: read {} bytes from CRED.TXT", n);
-            parse_cred_file(&buf[..n]);
+            parse_cred_file(n);
         }
         None => info!("CRED: CRED.TXT not found on card"),
     }

@@ -110,32 +110,59 @@ Offset  Size  Field
 
 ## Password Database Format (plaintext, before encryption)
 
-INI-style, section-per-entry. Human-readable and editable with any text editor before encryption.
+INI-style, section-per-entry. Human-readable and editable with any text editor.
 
 ```ini
-IPMGR
+IPCRED
+[https://github.com/]
+label=github.com
+username=beattie
+password=Kx7!mP2#qL
+comments=work account
 
-[github.com]
-username = beattie
-password = Kx7!mP2#qL
-comment = work account
-
-[gmail.com]
-username = beattie@gmail.com
-password = correct-horse-battery
+[https://gmail.com/]
+label="gmail.com"
+username=beattie@gmail.com
+password=correct-horse-battery
 ```
 
 **Rules:**
-- First line is the magic header `IPMGR`
-- Each entry is a `[section]` where the section name is the site label shown on the display
-- Fields are `key = value` — order within a section does not matter
+- First line is the magic header `IPCRED`
+- Each entry begins with a `[display]` line — the text shown on the device display while navigating; typically the site URL
+- Fields are `key=value` — no spaces around `=`
+- `label=` is the text typed to the host username field while navigating; quoted values have quotes stripped
 - Blank lines between entries are ignored
-- Unknown fields are preserved on re-write (forward compatibility)
-- `comment` field is optional — shown on display, not typed to host
+- `comments=` is optional — terminated by the next field or section header
 
-**Known fields:** `username`, `password`, `comment`
+**Known fields:** `label`, `username`, `password`, `comments`
 
-**Open question:** encrypt the whole file as one blob, or encrypt only the password fields and keep structure plaintext. Whole-file is simpler and leaks no metadata; per-field allows browsing entry names without the key. Decision deferred.
+### Credential Patterns
+
+**Normal — web login form:**
+```ini
+[https://github.com/]
+label=github.com
+username=beattie
+password=Kx7!mP2#qL
+```
+Scroll Lock → navigate (label appears in username field) → Enter/Tab (erases label, types username) → Enter/Tab (types password).
+
+**Command credential — shell command + password:**
+```ini
+[slogin eris]
+label=slogin sshtest@eris
+username=slogin -o PreferredAuthentications=password sshtest@eris
+password=secret
+```
+Scroll Lock → navigate (label visible in shell) → Enter (erases label, types and submits command) → Enter (types password). Used for `su`, `sudo`, `slogin` and similar.
+
+**Password-only — inject password at an existing prompt:**
+```ini
+[send password]
+username=
+password=secret
+```
+No label, empty username — device types nothing on activation. Enter sends Enter to host (submits a manually-typed command or is ignored at a password prompt) → Enter types password. A general-purpose building block.
 
 After encryption stored as `password.sec`.
 
@@ -144,20 +171,34 @@ After encryption stored as `password.sec`.
 ## Device Modes / State Machine
 
 ```
-LOCKED
-  │  user types passphrase on keyboard
+PASSTHROUGH
+  │  Scroll Lock (credentials loaded)
   ▼
-UNLOCKED
-  ├── PASSTHROUGH   — keystrokes forwarded to host normally
-  ├── PM_SELECT     — display shows credential list; Up/Down selects
-  ├── PM_TYPE_USER  — device types username via HID
-  ├── PM_WAIT       — waiting for user to press Enter/Tab to type password
-  └── FILE_SELECT   — display shows file list; select to decrypt+transfer
+PM_SELECT(cursor)          — label typed to host username field; Up/Down navigates
+  │  Enter / Tab           — erase label, type username → PM_TYPE_USER
+  │  Scroll Lock           — erase label → PASSTHROUGH
+  ▼
+PM_TYPE_USER(cursor)       — username live in host username field
+  │  Enter / Tab           — send Tab/Enter to host (move to password field) → PM_TYPE_PASS
+  │  Up / Down             — erase username, navigate → PM_SELECT or PM_TYPE_USER
+  │  Scroll Lock           — erase username → PASSTHROUGH
+  ▼
+PM_TYPE_PASS(cursor)       — host is at password field; waiting for user confirmation
+  │  Enter / Tab           — type password, send Enter/Tab → PASSTHROUGH
+  │  Scroll Lock           — cancel without erasing (avoids revealing password length)
+  ▼
+PASSTHROUGH
 ```
 
-**Trigger**: a key combination (e.g. Scroll Lock, or a configurable combo) switches from PASSTHROUGH to PM_SELECT while unlocked.
+**Trigger**: Scroll Lock switches from Passthrough to PM_SELECT (or PM_TYPE_USER if the first credential has no label). No effect if no credentials are loaded.
 
-**Lock**: device re-locks after configurable idle timeout, or on explicit lock key combo. Derived key is zeroed from RAM.
+**Navigation**: Up/Down arrows move between credentials while in PM_SELECT or PM_TYPE_USER. The current field content is erased before navigating.
+
+**send_key**: the device forwards whichever key the user pressed — Tab or Enter — at each advance step, so the host receives the key that matches its expected input (Tab to move between form fields, Enter to submit).
+
+**Cancel**: Scroll Lock at any PM state returns to Passthrough. In PM_TYPE_PASS, the host field is not erased to avoid revealing password length by the number of backspaces sent.
+
+**Lock**: not yet implemented — device re-locks after idle timeout; derived key zeroed from RAM.
 
 ---
 

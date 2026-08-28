@@ -1,4 +1,5 @@
 use core::num::NonZeroU8;
+use defmt::info;
 use crate::sd_mgr::{cred_count, get_cred};
 
 // HID keycodes
@@ -8,7 +9,6 @@ const HID_DOWN:        u8 = 0x51;
 const HID_ENTER:       u8 = 0x28;
 const HID_TAB:         u8 = 0x2B;
 pub const HID_BS:      u8 = 0x2A;   // backspace — used by kbd_task for erase
-pub const HID_SPACE:   u8 = 0x2C;   // space     — used by kbd_task for erase
 
 // Left Shift modifier byte
 const MOD_LSHIFT: u8 = 0x02;
@@ -41,8 +41,8 @@ impl Mode {
 /// Returned by handle_key; kbd_task executes fields in order:
 ///   forward → (or) erase → text → send_key → disp28 → disp36
 pub struct PmEffect {
-    pub forward:  bool,                  // pass received HID report to host unchanged
-    pub erase:    usize,                 // BS-SPC-BS × n to erase chars from host field
+    pub forward:  bool,                  // pass received HID report to host
+    pub erase:    usize,                 // BS × n to erase chars from host field
     pub text:     &'static str,          // then type this text character by character
     pub send_key: Option<u8>,            // then send this HID keycode (Tab or Enter)
     pub disp28:   Option<&'static str>,  // update row 28 (mode label), None = no change
@@ -51,10 +51,12 @@ pub struct PmEffect {
 
 impl PmEffect {
     fn forward() -> Self {
-        Self { forward: true,  erase: 0, text: "", send_key: None, disp28: None, disp36: None }
+        Self { forward: true,  erase: 0, text: "", send_key: None,
+                disp28: None, disp36: None }
     }
     fn swallow() -> Self {
-        Self { forward: false, erase: 0, text: "", send_key: None, disp28: None, disp36: None }
+        Self { forward: false, erase: 0, text: "", send_key: None,
+                disp28: None, disp36: None }
     }
 }
 
@@ -65,27 +67,30 @@ pub struct PmState {
 }
 
 /// Navigate to credential c, erasing `erase` chars from the host field first.
-/// If send is empty, skips PmSelect and goes straight to PmTypeUser (typing username).
+/// If send is empty, skips PmSelect and goes straight to
+/// PmTypeUser (typing username).
 /// Returns the new mode and the effect to execute.
 fn navigate_to(c: usize, erase: usize) -> (Mode, PmEffect) {
     let cred = get_cred(c).unwrap();
+    info!("navigate_to: c={} erase={} label={} username={}", c, erase,
+            cred.label, cred.username);
     if cred.label.is_empty() {
         let mode = Mode::PmTypeUser(c);
         (mode, PmEffect {
             forward: false, erase,
-            text:     cred.username.as_str(),
+            text:     cred.username,
             send_key: None,
             disp28:   Some(mode.label()),
-            disp36:   Some(cred.display.as_str()),
+            disp36:   Some(cred.display),
         })
     } else {
         let mode = Mode::PmSelect(c);
         (mode, PmEffect {
             forward: false, erase,
-            text:     cred.label.as_str(),
+            text:     cred.label,
             send_key: None,
             disp28:   Some(mode.label()),
-            disp36:   Some(cred.display.as_str()),
+            disp36:   Some(cred.display),
         })
     }
 }
@@ -147,10 +152,10 @@ impl PmState {
                     self.mode = Mode::PmTypeUser(cursor);
                     return PmEffect {
                         forward: false, erase,
-                        text:     get_cred(cursor).map_or("", |e| e.username.as_str()),
+                        text:     get_cred(cursor).map_or("", |e| e.username),
                         send_key: None,
                         disp28:   Some(self.mode.label()),
-                        disp36:   Some(get_cred(cursor).map_or("", |e| e.display.as_str())),
+                        disp36:   Some(get_cred(cursor).map_or("", |e| e.display)),
                     };
                 }
                 PmEffect::swallow()
@@ -189,7 +194,7 @@ impl PmState {
                         forward: false, erase: 0, text: "",
                         send_key: Some(send_key),
                         disp28: Some(self.mode.label()),
-                        disp36: Some(get_cred(cursor).map_or("", |e| e.display.as_str())),
+                        disp36: Some(get_cred(cursor).map_or("", |e| e.display)),
                     };
                 }
                 PmEffect::swallow()
@@ -213,7 +218,7 @@ impl PmState {
                     self.mode = Mode::Passthrough;
                     return PmEffect {
                         forward: false, erase: 0,
-                        text:     get_cred(cursor).map_or("", |e| e.password.as_str()),
+                        text:     get_cred(cursor).map_or("", |e| e.password),
                         send_key: Some(send_key),
                         disp28:   Some(self.mode.label()),
                         disp36:   Some(""),

@@ -393,13 +393,22 @@ async fn kbd_task(
                         let _ = hid.write(&report).await;
                     } else {
                         // Erase n chars from host field: BS-SPC-BS per char
+                        info!("PM: erase={} text={}", eff.erase, eff.text);
                         for _ in 0..eff.erase {
+                            /* this code was intended to erase text on a dumb
+                               terminal. It was found to confuse readline and
+                               may have been overkill from the start
                             for code in [pm::HID_BS, pm::HID_SPACE, pm::HID_BS] {
                                 let mut r = [0u8; 8];
                                 r[2] = code;
                                 let _ = hid.write(&r).await;
                                 let _ = hid.write(&[0u8; 8]).await;
                             }
+                            */
+                            let mut r = [0u8; 8];
+                            r[2] = pm::HID_BS;
+                            let _ = hid.write(&r).await;
+                            let _ = hid.write(&[0u8; 8]).await;
                         }
                         // Type text character by character
                         for c in eff.text.chars() {
