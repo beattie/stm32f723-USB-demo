@@ -1,0 +1,58 @@
+#!/bin/bash
+# sd-unlock — unmount SD card and remount read-write.
+#
+# Press Pause on the interposer keyboard BEFORE running this script to
+# disable write-protect.  If Pause was not pressed, this script exits
+# without unmounting; press Pause and run again.
+
+set -euo pipefail
+
+LABEL="Passwords"
+MOUNT="/media/$USER/$LABEL"
+
+DEV=$(findmnt -n -o SOURCE "$MOUNT" 2>/dev/null || true)
+if [ -z "$DEV" ]; then
+    echo "error: $MOUNT is not mounted" >&2
+    echo "  Recovery: find the device with 'lsblk' or" >&2
+    echo "    'ls /dev/disk/by-label/' then run:" >&2
+    echo "    udisksctl mount -b /dev/sdXN" >&2
+    echo "  to remount before running sd-unlock again." >&2
+    exit 1
+fi
+DISK=$(lsblk -no PKNAME "$DEV")
+
+# Two reads needed:
+#   1st: triggers the post-CSW WP_CHANGED check in msc_task, setting
+#        UnitAttention (the read itself gets CSW_OK).
+#   2nd: UnitAttention check fires → CSW_FAIL → kernel error recovery
+#        → REQUEST_SENSE → sd_revalidate_disk() → /sys/.../ro updated.
+# Poll until /sys/block/<disk>/ro goes to 0 (max 10 attempts, 0.5s apart).
+# Each pair of dd reads flushes a pending WP_CHANGED → UnitAttention →
+# sd_revalidate_disk cycle; retries handle the case where Pause was pressed
+# very recently and the interposer hasn't yet seen a SCSI command to process it.
+RO=1
+for try in $(seq 1 10); do
+    dd if="/dev/$DISK" of=/dev/null bs=512 count=1 2>/dev/null || true
+    dd if="/dev/$DISK" of=/dev/null bs=512 count=1 2>/dev/null || true
+    RO=$(cat "/sys/block/$DISK/ro")
+    [ "$RO" = "0" ] && break
+    sleep 1
+done
+
+if [ "$RO" != "0" ]; then
+    echo "error: SD card is still write-protected after $try tries" >&2
+    echo "  Press Pause on the interposer keyboard, then run sd-unlock again" >&2
+    exit 1
+fi
+
+udisksctl unmount -b "$DEV" --no-user-interaction
+udisksctl mount   -b "$DEV" --no-user-interaction > /dev/null
+
+OPTIONS=$(findmnt -n -o OPTIONS "$MOUNT" 2>/dev/null || true)
+if echo "$OPTIONS" | grep -qw "rw"; then
+    echo "SD unlocked: $MOUNT is read-write"
+else
+    echo "error: $MOUNT is not read-write" >&2
+    echo "  Press Pause on the interposer keyboard, then run sd-unlock again" >&2
+    exit 1
+fi

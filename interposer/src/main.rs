@@ -107,6 +107,7 @@ enum LedCmd {
     KeyboardConnected,
     KeyboardDisconnected,
     NotAKeyboard,
+    WriteProtect(bool),
 }
 
 static LED_CMD: Signal<CriticalSectionRawMutex, LedCmd> = Signal::new();
@@ -336,6 +337,7 @@ async fn kbd_task(
     let mut s: heapless::String<26> = heapless::String::new();
     write!(s, "{}", pm.mode.label()).ok();
     DISPLAY_CHANNEL.send(DisplayCmd::WriteLine(28, s)).await;
+    let mut wp_state = true;
 
     loop {
         LED_CMD.signal(LedCmd::KeyboardDisconnected);
@@ -383,7 +385,7 @@ async fn kbd_task(
                 }
                 Either::Second(Ok(HandlerEvent::HandlerEvent(
                             KbdEvent::KeyStatusUpdate(update)))) => {
-                    let eff = pm.handle_key(update.modifiers, &update.keypress);
+                    let eff = pm.handle_key(update.modifiers, &update.keypress, wp_state);
                     if eff.forward {
                         let mut report = [0u8; 8];
                         report[0] = update.modifiers;
@@ -392,19 +394,9 @@ async fn kbd_task(
                         }
                         let _ = hid.write(&report).await;
                     } else {
-                        // Erase n chars from host field: BS-SPC-BS per char
+                        // Erase n chars from host field: BS per char
                         info!("PM: erase={} text={}", eff.erase, eff.text);
                         for _ in 0..eff.erase {
-                            /* this code was intended to erase text on a dumb
-                               terminal. It was found to confuse readline and
-                               may have been overkill from the start
-                            for code in [pm::HID_BS, pm::HID_SPACE, pm::HID_BS] {
-                                let mut r = [0u8; 8];
-                                r[2] = code;
-                                let _ = hid.write(&r).await;
-                                let _ = hid.write(&[0u8; 8]).await;
-                            }
-                            */
                             let mut r = [0u8; 8];
                             r[2] = pm::HID_BS;
                             let _ = hid.write(&r).await;
@@ -447,6 +439,14 @@ async fn kbd_task(
                             write!(s, "{:<21}", &rest[..n]).ok();
                             DISPLAY_CHANNEL.send(DisplayCmd::WriteLine(44, s)).await;
                         }
+                    }
+                    if eff.toggle_wp {
+                        wp_state = !wp_state;
+                        msc::WP_STATE.store(wp_state,
+                                    core::sync::atomic::Ordering::Relaxed);
+                        msc::WP_CHANGED.store(true,
+                                    core::sync::atomic::Ordering::Relaxed);
+                        LED_CMD.signal(LedCmd::WriteProtect(wp_state));
                     }
                 }
                 Either::Second(Ok(_)) => {}
@@ -498,7 +498,7 @@ async fn led_task (
     pin_y: Peri<'static, embassy_stm32::peripherals::PE13>,
 ) {
     let _led_b     = Output::new(pin_b,  Level::High, GpioSpeed::Low); // BLUE
-    let _led_g     = Output::new(pin_g, Level::Low , GpioSpeed::Low); // GREEN
+    let mut led_g  = Output::new(pin_g, Level::High, GpioSpeed::Low); // GREEN
     let mut led_y  = Output::new(pin_y, Level::Low , GpioSpeed::Low); // YELLOW
 
     let mut yellow = 0u8;   // 0 = steady, nonzero = flashing
@@ -511,6 +511,8 @@ async fn led_task (
                     LedCmd::KeyboardConnected    => led_y.set_high(),
                     LedCmd::KeyboardDisconnected => led_y.set_low(),
                     LedCmd::NotAKeyboard         => { yellow = 1; },
+                    LedCmd::WriteProtect(wp)     => if wp {
+                        led_g.set_high() } else { led_g.set_low() },
                 }
             }
             Either::Second(_) => {

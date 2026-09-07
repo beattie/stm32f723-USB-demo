@@ -8,6 +8,9 @@ use embassy_usb::control::{InResponse, OutResponse, Recipient, RequestType};
 use core::sync::atomic::{AtomicBool, Ordering};
 use embassy_time::{with_timeout, Duration};
 
+pub static WP_STATE:   AtomicBool = AtomicBool::new(true);
+pub static WP_CHANGED: AtomicBool = AtomicBool::new(false);
+
 const CBW_SIGNATURE: u32 = 0x4342_5355; // "USBC" little-endian
 const CSW_SIGNATURE: u32 = 0x5342_5355; // "USBS" little-endian
 
@@ -18,6 +21,7 @@ const SCSI_TEST_UNIT_READY:     u8 = 0x00;
 const SCSI_REQUEST_SENSE:       u8 = 0x03;
 const SCSI_INQUIRY:             u8 = 0x12;
 const SCSI_MODE_SENSE_6:        u8 = 0x1A;
+const SCSI_MODE_SENSE_10:       u8 = 0x5A;
 const SCSI_START_STOP_UNIT:     u8 = 0x1B;
 const SCSI_PREVENT_ALLOW:       u8 = 0x1E;
 const SCSI_READ_CAPACITY_10:    u8 = 0x25;
@@ -57,12 +61,14 @@ impl Handler for MscControl {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum SenseState { Good, NotReady, UnitAttention }
+enum SenseState { Good, NotReady, UnitAttention, WriteProtected,
+    ParametersChanged }
 
 pub struct Msc<'d, D: Driver<'d>> {
-    ep_out: D::EndpointOut,
-    ep_in:  D::EndpointIn,
-    sense:  SenseState,
+    ep_out:        D::EndpointOut,
+    ep_in:         D::EndpointIn,
+    sense:         SenseState,
+    write_protect: bool,
 }
 
 pub trait SdAccess {
@@ -83,7 +89,8 @@ impl<'d, D: Driver<'d>> Msc<'d, D> {
             let ep_in  = alt.endpoint_bulk_in(None, 512);
             (ep_out, ep_in)
         };
-        Self { ep_out, ep_in, sense: SenseState::UnitAttention }
+        Self { ep_out, ep_in, sense: SenseState::UnitAttention,
+            write_protect: true }
     }
 
     pub async fn run<S: SdAccess>(&mut self, sd: &mut S) {
@@ -120,6 +127,10 @@ impl<'d, D: Driver<'d>> Msc<'d, D> {
             csw[8..12].copy_from_slice(&0u32.to_le_bytes());
             csw[12] = status;
             let _ = self.write_all(&csw).await;
+            if WP_CHANGED.swap(false, Ordering::Relaxed) {
+                self.write_protect = WP_STATE.load(Ordering::Relaxed);
+                self.sense = SenseState::UnitAttention;
+            }
             if !sd.is_present() {
                 info!("MSC: card removed");
                 return;
@@ -198,6 +209,17 @@ impl<'d, D: Driver<'d>> Msc<'d, D> {
 
     async fn handle_scsi<S: SdAccess>
             (&mut self, cb: &[u8], flags: u8, length: u32, sd: &mut S) -> u8 {
+        // Standard SCSI: UnitAttention blocks all commands except INQUIRY
+        // and REQUEST_SENSE.  This causes the host's block layer to
+        // immediately do error recovery (REQUEST_SENSE → sd_revalidate_disk)
+        // on any I/O, rather than waiting for the next periodic
+        // TEST_UNIT_READY poll which can be 30+ seconds away.
+        if self.sense == SenseState::UnitAttention
+            && cb[0] != SCSI_INQUIRY
+            && cb[0] != SCSI_REQUEST_SENSE
+        {
+            return CSW_FAIL;
+        }
         let dir_in = flags & 0x80 != 0;
         match cb[0] {
             SCSI_TEST_UNIT_READY => {
@@ -241,6 +263,12 @@ impl<'d, D: Driver<'d>> Msc<'d, D> {
                         SenseState::UnitAttention => {
                             r[2] = 0x06; r[12] = 0x28; // medium changed
                         }
+                        SenseState::WriteProtected => {
+                            r[2] = 0x07; r[12] = 0x27;
+                        }
+                        SenseState::ParametersChanged => {
+                            r[2] = 0x06; r[12] = 0x2A; r[13] = 0x01;
+                        }
                     }
                     self.sense = SenseState::Good;  // clear after reading
                     r[7] = 10;
@@ -252,7 +280,20 @@ impl<'d, D: Driver<'d>> Msc<'d, D> {
             SCSI_MODE_SENSE_6 => {
                 info!("MSC: MODE SENSE(6)");
                 if dir_in {
-                    let r = [0x03u8, 0x00, 0x00, 0x00];
+                    let mut r = [0x03u8, 0x00, 0x00, 0x00];
+                    r[2]      = if self.write_protect { 0x80 } else { 0x00 };
+                    let n     = (length as usize).min(r.len());
+                    let _     = self.write_all(&r[..n]).await;
+                }
+                CSW_OK
+            }
+            SCSI_MODE_SENSE_10 => {
+                info!("MSC: MODE SENSE(10)");
+                if dir_in {
+                    // 8-byte header; WP in byte 3 bit 7
+                    let mut r = [0u8; 8];
+                    r[0] = 0x00; r[1] = 0x06; // mode data length = 6 (excl. these 2 bytes)
+                    r[3] = if self.write_protect { 0x80 } else { 0x00 };
                     let n = (length as usize).min(r.len());
                     let _ = self.write_all(&r[..n]).await;
                 }
@@ -290,6 +331,10 @@ impl<'d, D: Driver<'d>> Msc<'d, D> {
                 CSW_OK
             }
             SCSI_WRITE_10 => {
+                if self.write_protect {
+                    self.sense = SenseState::WriteProtected;
+                    return CSW_FAIL;
+                }
                 let lba     = u32::from_be_bytes(cb[2..6].try_into().unwrap());
                 let sectors = u16::from_be_bytes(cb[7..9].try_into().unwrap());
                 info!("MSC: WRITE(10) lba={} sectors={}", lba, sectors);

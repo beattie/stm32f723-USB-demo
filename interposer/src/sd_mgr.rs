@@ -485,7 +485,7 @@ fn parse_cred_file(n: usize) {
 
         if !in_entry { continue; }
 
-        let mut set = |field: &mut (u16, u16), val: &str| {
+        let set = |field: &mut (u16, u16), val: &str| {
             let v = strip_quotes(val);
             let s = v.as_ptr() as usize - base;
             *field = (s as u16, (s + v.len()) as u16);

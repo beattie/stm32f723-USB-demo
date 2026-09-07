@@ -4,6 +4,7 @@ use crate::sd_mgr::{cred_count, get_cred};
 
 // HID keycodes
 const HID_SCROLL_LOCK: u8 = 0x47;
+const HID_PAUSE:       u8 = 0x48;
 const HID_UP:          u8 = 0x52;
 const HID_DOWN:        u8 = 0x51;
 const HID_ENTER:       u8 = 0x28;
@@ -41,22 +42,23 @@ impl Mode {
 /// Returned by handle_key; kbd_task executes fields in order:
 ///   forward → (or) erase → text → send_key → disp28 → disp36
 pub struct PmEffect {
-    pub forward:  bool,                  // pass received HID report to host
-    pub erase:    usize,                 // BS × n to erase chars from host field
-    pub text:     &'static str,          // then type this text character by character
-    pub send_key: Option<u8>,            // then send this HID keycode (Tab or Enter)
-    pub disp28:   Option<&'static str>,  // update row 28 (mode label), None = no change
-    pub disp36:   Option<&'static str>,  // update row 36 (credential name), None = no change
+    pub forward:   bool,                    // pass received HID report to host
+    pub erase:     usize,                   // BS × n to erase chars from host field
+    pub toggle_wp: bool,                    // toggle Write Protect
+    pub text:      &'static str,            // then type this text character by character
+    pub send_key:  Option<u8>,              // then send this HID keycode (Tab or Enter)
+    pub disp28:    Option<&'static str>,    // update row 28 (mode label), None = no change
+    pub disp36:    Option<&'static str>,    // update row 36 (credential name), None = no change
 }
 
 impl PmEffect {
     fn forward() -> Self {
-        Self { forward: true,  erase: 0, text: "", send_key: None,
-                disp28: None, disp36: None }
+        Self { forward: true,  erase: 0, toggle_wp: false, text: "",
+                send_key: None, disp28: None, disp36: None }
     }
     fn swallow() -> Self {
-        Self { forward: false, erase: 0, text: "", send_key: None,
-                disp28: None, disp36: None }
+        Self { forward: false, erase: 0, toggle_wp: false, text: "",
+                send_key: None, disp28: None, disp36: None }
     }
 }
 
@@ -77,20 +79,22 @@ fn navigate_to(c: usize, erase: usize) -> (Mode, PmEffect) {
     if cred.label.is_empty() {
         let mode = Mode::PmTypeUser(c);
         (mode, PmEffect {
-            forward: false, erase,
-            text:     cred.username,
-            send_key: None,
-            disp28:   Some(mode.label()),
-            disp36:   Some(cred.display),
+            forward:   false, erase,
+            text:      cred.username,
+            send_key:  None,
+            toggle_wp: false,
+            disp28:    Some(mode.label()),
+            disp36:    Some(cred.display),
         })
     } else {
         let mode = Mode::PmSelect(c);
         (mode, PmEffect {
-            forward: false, erase,
-            text:     cred.label,
-            send_key: None,
-            disp28:   Some(mode.label()),
-            disp36:   Some(cred.display),
+            forward:   false, erase,
+            text:      cred.label,
+            send_key:  None,
+            toggle_wp: false,
+            disp28:    Some(mode.label()),
+            disp36:    Some(cred.display),
         })
     }
 }
@@ -101,7 +105,7 @@ impl PmState {
     }
 
     pub fn handle_key(&mut self, modifiers: u8,
-                      keys: &[Option<NonZeroU8>]) -> PmEffect {
+                      keys: &[Option<NonZeroU8>], wp_on: bool) -> PmEffect {
         let _ = modifiers;
         let key     = |code: u8| keys.iter().any(|k| k.map_or(false, |v| v.get() == code));
         let tab     = key(HID_TAB);
@@ -112,10 +116,16 @@ impl PmState {
 
             // ── PASSTHROUGH ──────────────────────────────────────────────────
             Mode::Passthrough => {
-                if key(HID_SCROLL_LOCK) && cred_count() > 0 {
+                if key(HID_SCROLL_LOCK) && cred_count() > 0 && wp_on {
                     let (mode, eff) = navigate_to(0, 0);
                     self.mode = mode;
                     return eff;
+                } else if key(HID_PAUSE) {
+                    return PmEffect {
+                        forward: false, erase: 0, text: "",
+                        send_key: None, toggle_wp: true,
+                        disp28: None, disp36: None,
+                    };
                 }
                 PmEffect::forward()
             }
@@ -128,10 +138,11 @@ impl PmState {
                     let erase = get_cred(cursor).map_or(0, |e| e.label.len());
                     self.mode = Mode::Passthrough;
                     return PmEffect {
-                        forward: false, erase, text: "",
-                        send_key: None,
-                        disp28: Some(self.mode.label()),
-                        disp36: Some(""),
+                        forward:   false, erase, text: "",
+                        send_key:  None,
+                        toggle_wp: false,
+                        disp28:    Some(self.mode.label()),
+                        disp36:    Some(""),
                     };
                 }
                 if key(HID_UP) && cursor > 0 {
@@ -151,11 +162,12 @@ impl PmState {
                     let erase = get_cred(cursor).map_or(0, |e| e.label.len());
                     self.mode = Mode::PmTypeUser(cursor);
                     return PmEffect {
-                        forward: false, erase,
-                        text:     get_cred(cursor).map_or("", |e| e.username),
-                        send_key: None,
-                        disp28:   Some(self.mode.label()),
-                        disp36:   Some(get_cred(cursor).map_or("", |e| e.display)),
+                        forward:   false, erase,
+                        text:      get_cred(cursor).map_or("", |e| e.username),
+                        send_key:  None,
+                        toggle_wp: false,
+                        disp28:    Some(self.mode.label()),
+                        disp36:    Some(get_cred(cursor).map_or("", |e| e.display)),
                     };
                 }
                 PmEffect::swallow()
@@ -169,10 +181,11 @@ impl PmState {
                     let erase = get_cred(cursor).map_or(0, |e| e.username.len());
                     self.mode = Mode::Passthrough;
                     return PmEffect {
-                        forward: false, erase, text: "",
-                        send_key: None,
-                        disp28: Some(self.mode.label()),
-                        disp36: Some(""),
+                        forward:   false, erase, text: "",
+                        send_key:  None,
+                        toggle_wp: false,
+                        disp28:    Some(self.mode.label()),
+                        disp36:    Some(""),
                     };
                 }
                 if key(HID_UP) && cursor > 0 {
@@ -191,10 +204,12 @@ impl PmState {
                     // Advance: send Tab/Enter to move host to password field
                     self.mode = Mode::PmTypePass(cursor);
                     return PmEffect {
-                        forward: false, erase: 0, text: "",
-                        send_key: Some(send_key),
-                        disp28: Some(self.mode.label()),
-                        disp36: Some(get_cred(cursor).map_or("", |e| e.display)),
+                        forward:   false, erase: 0, text: "",
+                        send_key:  Some(send_key),
+                        toggle_wp: false,
+                        disp28:    Some(self.mode.label()),
+                        disp36:    Some(get_cred(cursor).map_or("",
+                                                    |e| e.display)),
                     };
                 }
                 PmEffect::swallow()
@@ -207,21 +222,23 @@ impl PmState {
                     // Cancel: don't erase — avoid revealing password length
                     self.mode = Mode::Passthrough;
                     return PmEffect {
-                        forward: false, erase: 0, text: "",
-                        send_key: None,
-                        disp28: Some(self.mode.label()),
-                        disp36: Some(""),
+                        forward:   false, erase: 0, text: "",
+                        send_key:  None,
+                        toggle_wp: false,
+                        disp28:    Some(self.mode.label()),
+                        disp36:    Some(""),
                     };
                 }
                 if advance {
                     // Confirm: type password then send Tab/Enter
                     self.mode = Mode::Passthrough;
                     return PmEffect {
-                        forward: false, erase: 0,
-                        text:     get_cred(cursor).map_or("", |e| e.password),
-                        send_key: Some(send_key),
-                        disp28:   Some(self.mode.label()),
-                        disp36:   Some(""),
+                        forward:   false, erase: 0,
+                        text:      get_cred(cursor).map_or("", |e| e.password),
+                        send_key:  Some(send_key),
+                        toggle_wp: false,
+                        disp28:    Some(self.mode.label()),
+                        disp36:    Some(""),
                     };
                 }
                 PmEffect::swallow()
