@@ -253,6 +253,79 @@ Both manual entry and random generation require a **text input loop**: reading k
 
 ---
 
+## Write Protect Workflow
+
+The SD card is kept read-only at the SCSI layer by default. The interposer enforces this: WRITE_10 commands are rejected with WRITE_PROTECTED sense while `write_protect = true`. The host sees the volume as read-only and mounts it accordingly.
+
+### Toggling Write Protect
+
+The **Pause** key is the physical presence confirmation for WP state changes. It is intercepted by the interposer (never forwarded to the host) and toggles the WP state:
+
+- `WP_STATE: AtomicBool` — current WP state, read by msc_task
+- `WP_CHANGED: AtomicBool` — set by kbd_task, cleared by msc_task after next CSW
+- On WP change: msc_task sets `SenseState::UnitAttention` (ASC 0x28, medium changed)
+- Linux receives UnitAttention, calls `sd_revalidate_disk()`, re-reads MODE_SENSE_6, updates `/sys/block/sdb/ro`
+
+The filesystem remains mounted with its original mount options until the user unmounts and remounts. UnitAttention with ASC 0x28 is required (not ASC 0x2A "parameters changed") — only 0x28 triggers `sd_revalidate_disk()` in the Linux kernel.
+
+### Mount State Inference
+
+The interposer can infer host mount state from SCSI traffic:
+
+| Signal | Inference |
+|--------|-----------|
+| PREVENT_ALLOW (0x1E) byte4=1 | Host has mounted the volume |
+| PREVENT_ALLOW (0x1E) byte4=0 | Host is unmounting |
+| WRITE_10 received | Host has mounted RW and is writing |
+| WP bit in MODE_SENSE_6 | What the host was told at mount time |
+
+**Auto-relock option (not yet implemented):** set a `writes_seen` flag on first WRITE_10 while WP=false; auto-set WP=true and signal UnitAttention on the next PREVENT_ALLOW=0 if `writes_seen`. This means the user never has to manually press Pause to re-lock — eject from the file manager after writing is sufficient.
+
+### PM Mode Security Invariant
+
+The password manager is only accessible when WP=true (SD read-only). If WP is toggled off while in a PM state, the device returns immediately to Passthrough. Scroll Lock (PM entry) is ignored while WP=false. This ensures credentials cannot be typed to the host while the SD is writable — an attacker with write access to the SD could not silently replace credentials.
+
+---
+
+## Credential Management Tool
+
+A host-side command-line (or GUI) tool manages the credential file. The interposer firmware only reads credentials at runtime; all creation, editing, and encryption happens on the host via this tool.
+
+### Workflow
+
+```
+sd-credentials [add|edit|remove|list|import|export]
+
+  1. Prompt: "Press Pause to unlock SD, then Enter"   ← physical presence confirmation
+  2. udisksctl mount -b /dev/sdb1                      (mounts RW; /sys/block/sdb/ro=0)
+  3. Decrypt CRED.TXT / password.sec → plaintext
+  4. Apply operation (add/edit/remove entry, open $EDITOR, etc.)
+  5. Re-encrypt → write back to SD
+  6. udisksctl unmount -b /dev/sdb1
+  7. Prompt: "Press Pause to re-lock SD, then Enter"   ← physical presence confirmation
+```
+
+Both Pause presses are explicit physical gestures confirming the user is present at the device. The tool owns the mount/unmount lifecycle; the interposer owns the WP enforcement.
+
+### Tool Responsibilities
+
+- Parse and validate the IPCRED format
+- Encrypt/decrypt with ChaCha20-Poly1305 using the derived key
+- Add, remove, and edit credential entries
+- Generate random passwords (character set: `a-z A-Z 0-9 !@#$%^&*-_+=`, default 20 chars)
+- Orchestrate unmount → WP toggle prompt → remount → edit → unmount → WP toggle prompt
+- Optionally: wrap an external editor (e.g. `$EDITOR`) for manual entry editing on the plaintext
+
+### Phased Implementation
+
+**Phase 1 (plaintext, no crypto):** CRED.TXT is a plaintext IPCRED file on the SD. The tool just handles mount/unmount prompts and file editing. The interposer reads it directly. This is the current state.
+
+**Phase 2 (encrypted):** Tool decrypts `password.sec` to a tmpfs file, opens editor, re-encrypts on save, wipes tmpfs. Interposer reads and decrypts at runtime using the derived key (requires passphrase entry on device and Argon2id KDF — see Key Derivation).
+
+The transition from Phase 1 to Phase 2 requires no changes to the PM state machine or display logic; only the credential loading path in `sd_mgr.rs` changes.
+
+---
+
 ## Future Features
 
 ### FIDO2 / WebAuthn
