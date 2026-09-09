@@ -7,7 +7,7 @@ mod sd_mgr;
 use defmt::info;
 use defmt_rtt as _;
 use embassy_executor::Spawner;
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use core::fmt::Write;
 
 use heapless::String;
@@ -110,7 +110,9 @@ enum LedCmd {
     WriteProtect(bool),
 }
 
-static LED_CMD: Signal<CriticalSectionRawMutex, LedCmd> = Signal::new();
+static LED_CMD:    Signal<CriticalSectionRawMutex, LedCmd> = Signal::new();
+static WP_TOGGLE:  Signal<CriticalSectionRawMutex, ()>   = Signal::new();
+static HID_ACTIVE: AtomicBool                            = AtomicBool::new(true);
 
 static HOST_STATE: HostState<8> = HostState::new();
 static BUS_STATE: BusState = BusState::new();
@@ -201,7 +203,7 @@ async fn main(spawner: Spawner) {
     HW_VERSION.store(version, Ordering::Relaxed);
     info!("Interposer version: {}", version);
 
-    let mut usb_dev_config = embassy_usb::Config::new(0x0483, 0x5741);
+    let mut usb_dev_config = embassy_usb::Config::new(0x1209, 0x200B);
     usb_dev_config.manufacturer = Some("Acme Electronics");
     usb_dev_config.product = Some("Interposer");
     usb_dev_config.serial_number = Some("0001");
@@ -290,6 +292,7 @@ async fn main(spawner: Spawner) {
     spawner.spawn(display_task(p.SPI1, p.PA5, p.PA7, p.PA4, p.PB1, p.PA1,
                                p.PA15).unwrap());
     info!("display spawned");
+    spawner.spawn(disconnect_task().unwrap());
     spawner.spawn(kbd_task(controller, handle, p.PB0, hid_writer).unwrap());
     info!("keyboard spawned");
 
@@ -303,6 +306,8 @@ async fn main(spawner: Spawner) {
             p.PE3,
     ).unwrap());
     info!("sd spawned");
+    // Boot armed: load credentials immediately
+    sd_mgr::ARM_SIGNAL.signal(true);
 
     loop {
         Timer::after_millis(1000).await;
@@ -387,15 +392,18 @@ async fn kbd_task(
                             KbdEvent::KeyStatusUpdate(update)))) => {
                     let eff = pm.handle_key(update.modifiers, &update.keypress, wp_state);
                     if eff.forward {
-                        let mut report = [0u8; 8];
-                        report[0] = update.modifiers;
-                        for (i, k) in update.keypress.iter().enumerate() {
-                            report[2 + i] = k.map_or(0, |v| v.get());
+                        if HID_ACTIVE.load(Ordering::Relaxed) {
+                            let mut report = [0u8; 8];
+                            report[0] = update.modifiers;
+                            for (i, k) in update.keypress.iter().enumerate() {
+                                report[2 + i] = k.map_or(0, |v| v.get());
+                            }
+                            let _ = hid.write(&report).await;
                         }
-                        let _ = hid.write(&report).await;
                     } else {
                         // Erase n chars from host field: BS per char
                         info!("PM: erase={} text={}", eff.erase, eff.text);
+                        if HID_ACTIVE.load(Ordering::Relaxed) {
                         for _ in 0..eff.erase {
                             let mut r = [0u8; 8];
                             r[2] = pm::HID_BS;
@@ -419,6 +427,7 @@ async fn kbd_task(
                             let _ = hid.write(&r).await;
                             let _ = hid.write(&[0u8; 8]).await;
                         }
+                        } // HID_ACTIVE
                         // Update display rows
                         if let Some(text) = eff.disp28 {
                             let mut s: heapless::String<26> = heapless::String::new();
@@ -442,11 +451,12 @@ async fn kbd_task(
                     }
                     if eff.toggle_wp {
                         wp_state = !wp_state;
-                        msc::WP_STATE.store(wp_state,
-                                    core::sync::atomic::Ordering::Relaxed);
-                        msc::WP_CHANGED.store(true,
-                                    core::sync::atomic::Ordering::Relaxed);
+                        msc::WP_STATE.store(wp_state, core::sync::atomic::Ordering::Relaxed);
                         LED_CMD.signal(LedCmd::WriteProtect(wp_state));
+                        sd_mgr::ARM_SIGNAL.signal(wp_state);
+                        // Delegate soft-disconnect to disconnect_task so kbd_task
+                        // stays in its event loop and the OTG_FS channel stays healthy.
+                        WP_TOGGLE.signal(());
                     }
                 }
                 Either::Second(Ok(_)) => {}
@@ -459,6 +469,34 @@ async fn kbd_task(
             }
         }
     }
+}
+
+/// Handles WP toggle soft-disconnect independently of kbd_task so the OTG_FS
+/// keyboard channel is not disturbed by the 1.5s USB-C disconnect window.
+#[embassy_executor::task]
+async fn disconnect_task() {
+    loop {
+        WP_TOGGLE.wait().await;
+        HID_ACTIVE.store(false, Ordering::Relaxed);
+        usb_soft_disconnect();
+        Timer::after_millis(1500).await;
+        usb_soft_reconnect();
+        HID_ACTIVE.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Soft-disconnect the OTG_HS device from the host.
+/// Sets DCTL.SDIS (bit 1) — hardware pulls D+ low, host sees disconnection.
+fn usb_soft_disconnect() {
+    const DCTL: *mut u32 = 0x4004_0804 as *mut u32;
+    unsafe { DCTL.write_volatile(DCTL.read_volatile() | (1 << 1)); }
+}
+
+/// Re-connect after a soft-disconnect.
+/// Clears DCTL.SDIS (bit 1) — hardware releases D+, host re-enumerates.
+fn usb_soft_reconnect() {
+    const DCTL: *mut u32 = 0x4004_0804 as *mut u32;
+    unsafe { DCTL.write_volatile(DCTL.read_volatile() & !(1 << 1)); }
 }
 
 unsafe fn init_otgphyc() {
@@ -498,7 +536,7 @@ async fn led_task (
     pin_y: Peri<'static, embassy_stm32::peripherals::PE13>,
 ) {
     let _led_b     = Output::new(pin_b,  Level::High, GpioSpeed::Low); // BLUE
-    let mut led_g  = Output::new(pin_g, Level::High, GpioSpeed::Low); // GREEN
+    let mut led_g  = Output::new(pin_g, Level::High, GpioSpeed::Low); // GREEN — on at boot (armed)
     let mut led_y  = Output::new(pin_y, Level::Low , GpioSpeed::Low); // YELLOW
 
     let mut yellow = 0u8;   // 0 = steady, nonzero = flashing

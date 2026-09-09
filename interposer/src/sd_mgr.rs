@@ -4,7 +4,7 @@
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use defmt::info;
 use heapless::String as HString;
-use embassy_futures::select::{select, Either};
+use embassy_futures::select::{select, select3, Either, Either3};
 use embassy_stm32::gpio::{Input, Pull};
 use embassy_stm32::sdmmc::{Config as SdmmcConfig, Sdmmc};
 use embassy_stm32::sdmmc::sd::{Addressable, CmdBlock, DataBlock, StorageDevice};
@@ -56,6 +56,22 @@ static mut FILE_BUF:    [u8; 4096]              = [0u8; 4096];
 static mut CRED_BOUNDS: [CredBounds; MAX_CREDS] = [EMPTY_BOUNDS; MAX_CREDS];
 static     CRED_COUNT:  AtomicU32               = AtomicU32::new(0);
 pub static CREDS_READY: AtomicBool              = AtomicBool::new(false);
+
+/// Signal from kbd_task: true = arm (load credentials), false = disarm (clear).
+pub static ARM_SIGNAL: Signal<CriticalSectionRawMutex, bool> = Signal::new();
+
+/// Wipe all credential data from memory and mark store as not ready.
+pub fn clear_credentials() {
+    unsafe {
+        let buf = &mut *core::ptr::addr_of_mut!(FILE_BUF);
+        buf.fill(0);
+        let bounds = &mut *core::ptr::addr_of_mut!(CRED_BOUNDS);
+        for b in bounds.iter_mut() { *b = EMPTY_BOUNDS; }
+    }
+    CRED_COUNT.store(0, Ordering::Release);
+    CREDS_READY.store(false, Ordering::Release);
+    info!("CRED: cleared");
+}
 
 pub fn cred_count() -> usize {
     CRED_COUNT.load(Ordering::Acquire) as usize
@@ -139,13 +155,18 @@ pub async fn sd_task(
 
     loop {
         // ── Phase 1: no card ─────────────────────────────────────────────────
-        // Drain any incoming MSC requests with failure so msc_task never blocks.
+        // Drain MSC requests and handle ARM_SIGNAL (disarm only — no card to read).
         CARD_PRESENT.store(false, Ordering::Relaxed);
         loop {
             if cdet_pin.is_low() { break; }
-            match select(MSC_REQ.receive(), Timer::after_millis(100)).await {
-                Either::First(req) => respond_fail(req),
-                Either::Second(_)  => {}
+            match select3(MSC_REQ.receive(), Timer::after_millis(100),
+                          ARM_SIGNAL.wait()).await {
+                Either3::First(req) => respond_fail(req),
+                Either3::Second(_)  => {}
+                Either3::Third(arm) => {
+                    if !arm { clear_credentials(); }
+                    // arm=true with no card: ignored — card must be present to arm
+                }
             }
         }
         Timer::after_millis(100).await; // debounce
@@ -165,12 +186,13 @@ pub async fn sd_task(
         CARD_PRESENT.store(true, Ordering::Relaxed);
         info!("SD: {} sectors ready", sectors);
         fat_list_root(&mut dev).await;
-        load_credentials(&mut dev).await;
+        // Credentials are NOT loaded at boot — loaded only when armed via Pause.
 
         // ── Phase 3: service requests until card removed ──────────────────────
         loop {
-            match select(MSC_REQ.receive(), Timer::after_millis(100)).await {
-                Either::First(MscReq::Read(lba)) => {
+            match select3(MSC_REQ.receive(), Timer::after_millis(100),
+                          ARM_SIGNAL.wait()).await {
+                Either3::First(MscReq::Read(lba)) => {
                     // Read from SD into local block, then copy to shared buf.
                     let mut block = DataBlock::new();
                     let ok = dev.read_block(lba, &mut block).await.is_ok();
@@ -182,7 +204,7 @@ pub async fn sd_task(
                     }
                     MSC_RESP.signal(MscResp::Read(ok));
                 }
-                Either::First(MscReq::Write(lba)) => {
+                Either3::First(MscReq::Write(lba)) => {
                     // Copy from shared buf into local block, then write to SD.
                     let mut block = DataBlock::new();
                     {
@@ -194,11 +216,17 @@ pub async fn sd_task(
                     let ok = dev.write_block(lba, &block).await.is_ok();
                     MSC_RESP.signal(MscResp::Write(ok));
                 }
-                Either::Second(_) => {
+                Either3::Second(_) => {
                     if cdet_pin.is_high() {
                         info!("SD: card removed");
+                        crate::msc::CARD_REMOVED.signal(());
+                        clear_credentials();
                         break; // → Phase 1
                     }
+                }
+                Either3::Third(arm) => {
+                    if arm { load_credentials(&mut dev).await; }
+                    else   { clear_credentials(); }
                 }
             }
         }

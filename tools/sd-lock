@@ -29,12 +29,18 @@ DISK=$(lsblk -no PKNAME "$DEV")
 
 # Two reads needed: 1st flushes WP_CHANGED → UnitAttention (CSW_OK);
 # 2nd consumes UnitAttention → kernel REQUEST_SENSE → sd_revalidate_disk.
-dd if="/dev/$DISK" of=/dev/null bs=512 count=1 2>/dev/null || true
-dd if="/dev/$DISK" of=/dev/null bs=512 count=1 2>/dev/null || true
+# Poll until /sys/block/<disk>/ro goes to 1 (max 10 attempts, 1s apart).
+RO=0
+for try in $(seq 1 10); do
+    dd if="/dev/$DISK" of=/dev/null bs=512 count=1 2>/dev/null || true
+    dd if="/dev/$DISK" of=/dev/null bs=512 count=1 2>/dev/null || true
+    RO=$(cat "/sys/block/$DISK/ro")
+    [ "$RO" = "1" ] && break
+    sleep 1
+done
 
-RO=$(cat "/sys/block/$DISK/ro")
 if [ "$RO" != "1" ]; then
-    echo "error: SD card is still read-write" >&2
+    echo "error: SD card is still read-write after $try tries" >&2
     echo "  Press Pause on the interposer keyboard, then run sd-lock again" >&2
     exit 1
 fi

@@ -7,9 +7,12 @@ use embassy_usb::Handler;
 use embassy_usb::control::{InResponse, OutResponse, Recipient, RequestType};
 use core::sync::atomic::{AtomicBool, Ordering};
 use embassy_time::{with_timeout, Duration};
+use embassy_futures::select::{select, Either};
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::signal::Signal;
 
-pub static WP_STATE:   AtomicBool = AtomicBool::new(true);
-pub static WP_CHANGED: AtomicBool = AtomicBool::new(false);
+pub static WP_STATE:     AtomicBool = AtomicBool::new(true);
+pub static CARD_REMOVED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
 const CBW_SIGNATURE: u32 = 0x4342_5355; // "USBC" little-endian
 const CSW_SIGNATURE: u32 = 0x5342_5355; // "USBS" little-endian
@@ -89,18 +92,31 @@ impl<'d, D: Driver<'d>> Msc<'d, D> {
             let ep_in  = alt.endpoint_bulk_in(None, 512);
             (ep_out, ep_in)
         };
-        Self { ep_out, ep_in, sense: SenseState::UnitAttention,
-            write_protect: true }
+        Self { ep_out, ep_in, sense: SenseState::UnitAttention, write_protect: true }
     }
 
     pub async fn run<S: SdAccess>(&mut self, sd: &mut S) {
+        // Clear any stale removal signal from a previous run cycle.
+        CARD_REMOVED.try_take();
         self.ep_out.wait_enabled().await;
         info!("MSC: endpoint enabled");
         loop {
+            // Sync WP state at the top of every iteration so that changes made
+            // by disconnect_task (soft-disconnect for WP toggle) are picked up
+            // before the host's first MODE SENSE after reconnect.
+            self.write_protect = WP_STATE.load(Ordering::Relaxed);
             let mut cbw = [0u8; 512];
-            let n = match self.ep_out.read(&mut cbw).await {
-                Ok(n) => n,
-                Err(_) => { self.ep_out.wait_enabled().await; continue; }
+            let n = match select(
+                self.ep_out.read(&mut cbw),
+                CARD_REMOVED.wait(),
+            ).await {
+                Either::First(Ok(n))  => n,
+                Either::First(Err(_)) => {
+                    self.ep_out.wait_enabled().await;
+                    self.write_protect = WP_STATE.load(Ordering::Relaxed);
+                    continue;
+                }
+                Either::Second(_)     => { info!("MSC: card removed"); return; }
             };
             if n < 31 {
                 info!("MSC: short CBW ({})", n);
@@ -127,14 +143,6 @@ impl<'d, D: Driver<'d>> Msc<'d, D> {
             csw[8..12].copy_from_slice(&0u32.to_le_bytes());
             csw[12] = status;
             let _ = self.write_all(&csw).await;
-            if WP_CHANGED.swap(false, Ordering::Relaxed) {
-                self.write_protect = WP_STATE.load(Ordering::Relaxed);
-                self.sense = SenseState::UnitAttention;
-            }
-            if !sd.is_present() {
-                info!("MSC: card removed");
-                return;
-            }
         }
     }
 
@@ -209,18 +217,31 @@ impl<'d, D: Driver<'d>> Msc<'d, D> {
 
     async fn handle_scsi<S: SdAccess>
             (&mut self, cb: &[u8], flags: u8, length: u32, sd: &mut S) -> u8 {
+        if cb.is_empty() { return CSW_FAIL; }
         // Standard SCSI: UnitAttention blocks all commands except INQUIRY
         // and REQUEST_SENSE.  This causes the host's block layer to
         // immediately do error recovery (REQUEST_SENSE → sd_revalidate_disk)
         // on any I/O, rather than waiting for the next periodic
         // TEST_UNIT_READY poll which can be 30+ seconds away.
-        if self.sense == SenseState::UnitAttention
+        let dir_in = flags & 0x80 != 0;
+        if (self.sense == SenseState::UnitAttention || self.sense == SenseState::NotReady)
             && cb[0] != SCSI_INQUIRY
             && cb[0] != SCSI_REQUEST_SENSE
         {
+            // Drain data-out payload before failing so the BOT stream stays
+            // intact — otherwise the next CBW read sees write data instead.
+            if !dir_in && length > 0 {
+                let mut buf = [0u8; 512];
+                let mut rem = length as usize;
+                while rem > 0 {
+                    match self.ep_out.read(&mut buf[..rem.min(512)]).await {
+                        Ok(n)  => rem = rem.saturating_sub(n),
+                        Err(_) => break,
+                    }
+                }
+            }
             return CSW_FAIL;
         }
-        let dir_in = flags & 0x80 != 0;
         match cb[0] {
             SCSI_TEST_UNIT_READY => {
                 if self.sense == SenseState::UnitAttention {
@@ -270,7 +291,7 @@ impl<'d, D: Driver<'d>> Msc<'d, D> {
                             r[2] = 0x06; r[12] = 0x2A; r[13] = 0x01;
                         }
                     }
-                    self.sense = SenseState::Good;  // clear after reading
+                    self.sense = SenseState::Good;
                     r[7] = 10;
                     let n = (length as usize).min(r.len());
                     let _ = self.write_all(&r[..n]).await;
@@ -314,6 +335,7 @@ impl<'d, D: Driver<'d>> Msc<'d, D> {
                 CSW_OK
             }
             SCSI_READ_10 => {
+                if cb.len() < 9 { return CSW_FAIL; }
                 let lba     = u32::from_be_bytes(cb[2..6].try_into().unwrap());
                 let sectors = u16::from_be_bytes(cb[7..9].try_into().unwrap());
                 info!("MSC: READ(10) lba={} sectors={}", lba, sectors);
@@ -331,12 +353,21 @@ impl<'d, D: Driver<'d>> Msc<'d, D> {
                 CSW_OK
             }
             SCSI_WRITE_10 => {
+                if cb.len() < 9 { return CSW_FAIL; }
+                let lba     = u32::from_be_bytes(cb[2..6].try_into().unwrap());
+                let sectors = u16::from_be_bytes(cb[7..9].try_into().unwrap());
                 if self.write_protect {
+                    info!("MSC: WRITE(10) lba={} sectors={} REJECTED (write-protected)",
+                            lba, sectors);
+                    // Drain the incoming sector data before failing — without
+                    // this the next CBW read sees write data instead, breaking BOT.
+                    let mut buf = [0u8; 512];
+                    for _ in 0..sectors {
+                        let _ = self.read_sector_buf(&mut buf).await;
+                    }
                     self.sense = SenseState::WriteProtected;
                     return CSW_FAIL;
                 }
-                let lba     = u32::from_be_bytes(cb[2..6].try_into().unwrap());
-                let sectors = u16::from_be_bytes(cb[7..9].try_into().unwrap());
                 info!("MSC: WRITE(10) lba={} sectors={}", lba, sectors);
                 let mut buf = [0u8; 512];
                 for i in 0..sectors {
