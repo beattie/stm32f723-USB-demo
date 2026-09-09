@@ -131,7 +131,11 @@ Pictures/   board photos
   - BOT Mass Storage Reset (0xFF) and Get Max LUN (0xFE) handled via embassy_usb::Handler — fixes USB reset loop on removal
   - run_no_card() services bulk endpoint while card absent; INQUIRY answered with CSW_OK so SCSI device object is created immediately
   - Known issue: starting with no card inserted → Linux does not automount on first card insertion (udisks2 treats hot media insert differently from new device attach); start with card inserted for automount
-- [ ] SD shared access: MSC + password manager simultaneously (SD manager task with request/response channel)
+- [x] SD shared access — sd_mgr task owns SDMMC peripheral, arbitrates MSC and PM via MSC_REQ/MSC_RESP channel 2026-09-09
+- [x] WP write-protect enforcement — WRITE_10 rejected with WRITE_PROTECTED sense when armed; WP state synced at top of every run() loop 2026-09-09
+- [x] WP state transitions via USB soft-disconnect — Pause triggers DCTL.SDIS disconnect (1.5s) via disconnect_task; host unmounts cleanly and remounts RO or RW; keyboard passthrough unaffected 2026-09-09 (commit bbc5895)
+- [x] ARM_SIGNAL credential lifecycle — credentials loaded on arm, wiped on disarm or card removal; CARD_REMOVED signal for instant removal detection 2026-09-09
+- [x] SCSI hardening — zero-length CDB and short CDB panics fixed; data drain before CSW_FAIL on write-protected and UnitAttention paths 2026-09-09
 - [ ] Password manager state machine — Rust/Embassy port from ~/projects/stm32f746-disc
 
 ## v0.2 Status
@@ -149,8 +153,38 @@ Pictures/   board photos
 - [x] MSC WRITE(10) — confirmed working 2026-08-20 (commit 8447d64)
 - [x] SD card removal/insertion/change detection — 2026-08-21; card swap confirmed working
   - Known issue: no automount when starting with no card inserted (udisks2 limitation)
-- [ ] SD shared access for password manager
+- [x] SD shared access — sd_mgr task, MSC_REQ/MSC_RESP channel 2026-09-09
+- [x] WP enforcement + soft-disconnect — armed/disarmed via Pause, clean host remount 2026-09-09 (commit bbc5895)
 - [ ] Password manager state machine (Rust/Embassy)
+
+## Security Model
+
+### Threat model
+The device sits between an untrusted PC (USB-C) and a trusted keyboard (USB-A). The PC is treated as a potentially hostile host. The SD card holds credentials in plaintext (CRED.TXT); encryption is planned but not yet implemented.
+
+**Physical security is nearly as critical as key security.** An attacker with physical access to the interposer or SD card can read or overwrite CRED.TXT without any involvement from the firmware — the SD card is a standard card and any SD reader can mount it. The write-protect mechanism is a USB-layer control only; the SD hardware write-protect pin is not used. Keep the device and card physically secure at all times.
+
+### What is protected
+- **Writes to the SD card via USB**: WRITE_10 is rejected with WRITE_PROTECTED sense when armed (WP=true). The PC cannot modify CRED.TXT over USB while the device is armed.
+- **Credential data in MCU RAM**: credentials are wiped immediately on disarm or card removal; they never leave the MCU via any interface other than HID keystrokes.
+- **WP transitions**: Pause triggers a USB soft-disconnect (1.5s); the PC is off the bus during the state change, eliminating the race between WP change and write acceptance.
+
+### What is NOT protected (by design or current limitation)
+- **READ access to CRED.TXT**: the SD card is always readable via MSC regardless of WP state. The credential file is visible to the PC at all times. This is a fundamental architectural constraint — the same SD interface serves both MSC and the credential reader. Encryption of CRED.TXT is the planned mitigation.
+- **Physical access to the SD card**: anyone who can remove the SD card can mount it on any standard reader and read or overwrite CRED.TXT freely, bypassing all firmware controls. The interposer and SD card must be treated as physical secrets on par with the credentials themselves.
+
+### MSC attack surface
+Because the credential file is always readable, key security depends on preventing the PC from **replacing** credentials (write-protect) and on firmware correctness. Known MSC attack vectors to keep in mind:
+
+- **Credential substitution via MSC write when disarmed**: the only window where the PC can write to the SD card is when WP=false. A compromised PC could overwrite CRED.TXT with attacker-controlled credentials that would be typed on next arm. Mitigation: only disarm in a trusted environment; the disarm window should be brief.
+- **BOT stream desynchronization**: if the data-drain logic before a CSW_FAIL is wrong, the host can shift the BOT framing and inject a crafted CBW in place of sector data. All write-reject and UnitAttention paths explicitly drain the data-out payload before sending CSW.
+- **Malformed SCSI commands**: zero-length or short CDB could previously panic the firmware (HardFault → reset, losing armed state). Fixed — zero-length CDB returns CSW_FAIL; READ_10/WRITE_10 validate cb.len() >= 9 before indexing.
+- **Unknown SCSI opcodes**: fall through to CSW_FAIL with no SD access. No write path is reachable via unrecognised commands.
+- **Physical SD card removal and external modification**: an attacker with physical access can remove the card, mount it on any reader, overwrite CRED.TXT with arbitrary content, and reinsert it — firmware write-protect provides no protection against this. Physical security of the device is required.
+- **SWD debug port**: full firmware access via the LPC-LINK2 header. Disable or protect in a production device.
+
+### Security invariant
+At all times: if WP=true (armed), no WRITE_10 via USB completes successfully, and credentials in RAM are current with the card. If WP=false (disarmed), credentials in RAM are zeroed. Physical access to the SD card or SWD header defeats all firmware-level protections.
 
 ## DFU Notes
 
