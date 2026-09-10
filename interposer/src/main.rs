@@ -29,8 +29,6 @@ use embassy_stm32::rcc::{
 };
 use embassy_stm32::time::Hertz;
 use embassy_stm32::Config;
-use embassy_stm32::sdmmc::{Sdmmc, Config as SdmmcConfig};
-use embassy_stm32::sdmmc::sd::{StorageDevice, CmdBlock, Addressable};
 
 use embassy_stm32::usb::InterruptHandler as UsbInterruptHandler;
 use embassy_stm32::usb::Driver as UsbDriver;
@@ -65,7 +63,6 @@ use static_cell::StaticCell;
 
 use embassy_time::Timer;
 
-use block_device_driver::{BlockDevice};
 
 use mipidsi::interface::SpiInterface;   // Provides builder for DisplayInterface
 use mipidsi::{Builder,                  // Provides builder for Display
@@ -79,7 +76,6 @@ use embedded_graphics::{mono_font::{ ascii:: FONT_7X14}};
 use embedded_graphics::mono_font::{MonoTextStyle, MonoTextStyleBuilder};
 use embedded_graphics::text::{Baseline, TextStyleBuilder};
 
-use aligned::{Aligned, A4};
 
 use panic_probe as _;
 
@@ -562,89 +558,6 @@ async fn led_task (
     }
 }
 
-#[embassy_executor::task]
-async fn sd_task(
-    sdmmc:  Peri<'static, embassy_stm32::peripherals::SDMMC1>,
-    dma:    Peri<'static, embassy_stm32::peripherals::DMA2_CH3>,
-    clk:    Peri<'static, embassy_stm32::peripherals::PC12>,
-    cmd:    Peri<'static, embassy_stm32::peripherals::PD2>,
-    d0:     Peri<'static, embassy_stm32::peripherals::PC8>,
-    _d1:     Peri<'static, embassy_stm32::peripherals::PC9>,
-    _d2:     Peri<'static, embassy_stm32::peripherals::PC10>,
-    _d3:     Peri<'static, embassy_stm32::peripherals::PC11>,
-) {
-    info!("SD task started");
-    let mut buf: String<26> = String::new();
-
-#[cfg(feature = "gpio-test")]
-{
-   // validate conectivity
-   let mut pin_clk = Output::new(clk, Level::Low, GpioSpeed::VeryHigh);
-   let mut pin_cmd = Output::new(cmd, Level::Low, GpioSpeed::VeryHigh);
-   let mut pin_d0  = Output::new(d0,  Level::Low, GpioSpeed::VeryHigh);
-   let mut pin_d1  = Output::new(d1,  Level::Low, GpioSpeed::VeryHigh);
-   let mut pin_d2  = Output::new(d2,  Level::Low, GpioSpeed::VeryHigh);
-   let mut pin_d3  = Output::new(d3,  Level::Low, GpioSpeed::VeryHigh);
-
-   loop {
-       pin_clk.toggle();
-       pin_cmd.toggle();
-       pin_d0.toggle();
-       pin_d1.toggle();
-       pin_d2.toggle();
-       pin_d3.toggle();
-       // embassy_time::Timer::after_secs(1).await;
-       cortex_m::asm::delay(270); // ~1.25 μs at 216 MHz → ~400 kHz
-   }
-} // End of gpio-test
-#[cfg(feature = "sdmmc_1bit")]
-    let mut sd = Sdmmc::new_1bit(
-        sdmmc, dma, Irqs, clk, cmd, d0,
-        SdmmcConfig::default(),
-    );
-#[cfg(feature = "sdmmc_4bit")]
-    let mut sd = Sdmmc::new_4bit(
-        sdmmc, dma, Irqs, clk, cmd, d0, d1, d2, d3,
-        SdmmcConfig::default(),
-    );
-
-    let mut cmd_block = CmdBlock::new();
-    embassy_time::Timer::after_millis(500).await;
-    loop {
-        match StorageDevice::new_sd_card(&mut sd, &mut cmd_block,
-                                         Hertz(400_000)).await {
-            Ok(mut dev) => {
-                info!("SD card: {}MB", dev.card().size() / 1_000_000);
-                // 512 bytes, one SD block
-                buf.clear();
-                if dev.card().size() > 1_000_000_000 {
-                    write!(&mut buf, "SD card: {}GB", dev.card().size() /
-                           1_000_000_000).unwrap();
-                } else {
-                    write!(&mut buf, "SD card: {}MB", dev.card().size() /
-                           1_000_000).unwrap();
-                }
-                DISPLAY_CHANNEL.send(DisplayCmd::WriteLine(28, buf)).await;
-                let mut buf: Aligned<A4, [u8; 512]> = Aligned([0u8; 512]);
-                loop {
-                    dev.read(0, core::slice::from_mut(&mut buf)).await.ok();
-                    embassy_time::Timer::after_millis(1000).await;
-                }
-                //break;
-            }
-            Err(e) => {
-                info!("SD init failed: {:?}", e);
-                DISPLAY_CHANNEL.send(DisplayCmd::Clear).await;
-                embassy_time::Timer::after_millis(1000).await;
-            }
-        }
-    }
-/*
-    loop {
-        embassy_time::Timer::after_secs(60).await;
-    }
-*/
-}
 
 #[embassy_executor::task]
 async fn display_task(
