@@ -157,6 +157,12 @@ Pictures/   board photos
 - [x] WP enforcement + soft-disconnect — armed/disarmed via Pause, clean host remount 2026-09-09 (commit bbc5895)
 - [ ] Password manager state machine (Rust/Embassy)
 
+## Schematic v0.3 Change List
+
+- [ ] **R20 (green LED, PE11)**: change to 2.2kΩ — confirmed well-matched in brightness to yellow LED (R22=100Ω). Green eye sensitivity requires much higher R than other colors.
+- [ ] **USART3 header**: replace PA2/PA3 USART2 debug header with PB10/PB11 USART3 header — one connector serves both debug and ROM bootloader DFU.
+- [ ] **LED PWM**: PE9/PE11/PE13 are TIM1 CH1/2/3 (AF1) — PWM brightness control possible if global dimming is wanted.
+
 ## Security Model
 
 ### Threat model
