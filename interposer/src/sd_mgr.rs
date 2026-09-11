@@ -186,7 +186,8 @@ pub async fn sd_task(
         CARD_PRESENT.store(true, Ordering::Relaxed);
         info!("SD: {} sectors ready", sectors);
         fat_list_root(&mut dev).await;
-        // Credentials are NOT loaded at boot — loaded only when armed via Pause.
+        // Credentials loaded at boot via ARM_SIGNAL=true from main.
+        // Reloaded on arm (Pause), cleared on disarm or card removal.
 
         // ── Phase 3: service requests until card removed ──────────────────────
         loop {
