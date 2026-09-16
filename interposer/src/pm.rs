@@ -202,14 +202,21 @@ impl PmState {
                 }
                 if advance {
                     // Advance: send Tab/Enter to move host to password field
-                    self.mode = Mode::PmTypePass(cursor);
+                    let disp = if key(HID_ENTER) &&
+                            get_cred(cursor).map_or(true,
+                                                |e| e.password.is_empty()) {
+                        self.mode = Mode::Passthrough;
+                        ""
+                    } else {
+                        self.mode = Mode::PmTypePass(cursor);
+                        get_cred(cursor).map_or("", |e| e.display)
+                    };
                     return PmEffect {
                         forward:   false, erase: 0, text: "",
                         send_key:  Some(send_key),
                         toggle_wp: false,
                         disp28:    Some(self.mode.label()),
-                        disp36:    Some(get_cred(cursor).map_or("",
-                                                    |e| e.display)),
+                        disp36:    Some(disp),
                     };
                 }
                 PmEffect::swallow()

@@ -98,6 +98,9 @@ enum DisplayCmd {
 static DISPLAY_CHANNEL: Channel<CriticalSectionRawMutex, DisplayCmd, 4> =
         Channel::new();
 
+static SERIAL_CHANNEL: Channel<CriticalSectionRawMutex,
+        heapless::String<80>, 8> = Channel::new();
+
 #[derive(Clone, Copy)]
 enum LedCmd {
     KeyboardConnected,
