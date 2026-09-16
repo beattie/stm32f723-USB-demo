@@ -93,15 +93,16 @@ module display()
 		translate([0, 0, -5]) rotate([15, 0, 0]) {
 			translate([0, 0, plate_thick]) difference() {
 				union() {
-					translate([0, extension_l - display_t - 8, 0])
-							cube([4.5, display_t + 8, display_h + 5]);
-					translate([extension_w - 4.5,
+					translate([0.25, extension_l - display_t - 8, 0])
+							cube([4.0, display_t + 8, display_h + 5]);
+					translate([extension_w - 4.25,
 							extension_l - display_t - 8, 0])
-						cube([4.5, display_t + 8, display_h + 5]);
+						cube([4.0, display_t + 8, display_h + 5]);
 				}
 				translate([3, extension_l - 9, 0])
 					cube([display_w, display_t + 0.5, display_h+6]);
 			}
+			%translate([2.75, 11, plate_thick+2.25]) cube([display_w, display_t, display_h]);
 		}
 	}
 }

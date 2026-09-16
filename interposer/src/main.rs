@@ -30,6 +30,10 @@ use embassy_stm32::rcc::{
 use embassy_stm32::time::Hertz;
 use embassy_stm32::Config;
 
+use embassy_stm32::usart::UartTx;
+use embassy_stm32::mode::Async;
+
+
 use embassy_stm32::usb::InterruptHandler as UsbInterruptHandler;
 use embassy_stm32::usb::Driver as UsbDriver;
 
@@ -165,6 +169,12 @@ bind_interrupts!(struct Irqs {
             embassy_stm32::peripherals::SDMMC1>;
     DMA2_STREAM3 => embassy_stm32::dma::InterruptHandler<
             embassy_stm32::peripherals::DMA2_CH3>;
+    USART2 => embassy_stm32::usart::InterruptHandler<
+            embassy_stm32::peripherals::USART2>;
+    DMA1_STREAM6 => embassy_stm32::dma::InterruptHandler<
+            embassy_stm32::peripherals::DMA1_CH6>;
+    DMA1_STREAM5 => embassy_stm32::dma::InterruptHandler<
+            embassy_stm32::peripherals::DMA1_CH5>;
 });
 
 #[embassy_executor::main]
@@ -195,6 +205,27 @@ async fn main(spawner: Spawner) {
     let _rgb_r = Output::new(p.PB4,  Level::Low , GpioSpeed::Low); // RGB RED
     let _rgb_g = Output::new(p.PB5,  Level::Low , GpioSpeed::Low); // RGB GREEN
     let _rgb_b = Output::new(p.PB6,  Level::Low , GpioSpeed::Low); // RGB BLUE
+
+    let mut usart_config = embassy_stm32::usart::Config::default();
+
+    usart_config.baudrate = 115_200;
+
+    let usart = embassy_stm32::usart::Uart::new(
+        p.USART2,
+        p.PA3,      // Rx Pin
+        p.PA2,      // Tx Pin
+        p.DMA1_CH6, // Tx DMA Channel
+        p.DMA1_CH5, // Rx DMA Channel
+        Irqs,
+        usart_config,
+    ).unwrap();
+    let (tx, _rx) = usart.split();
+
+    let mut msg: heapless::String<80> = heapless::String::new();
+    write!(msg, "[boot]\r\n").ok();
+    SERIAL_CHANNEL.send(msg).await;
+
+    spawner.spawn(usart_write_task(tx).unwrap());
 
     info!("STM32F723 Embassy bringup — SYSCLK=216MHz");
 
@@ -649,3 +680,12 @@ async fn msc_task(msc: &'static mut msc::Msc<'static, HsDriver>) {
     }
 }
 
+#[embassy_executor::task]
+async fn usart_write_task(
+    mut tx: UartTx<'static, Async>)
+{
+    loop {
+        let msg = SERIAL_CHANNEL.receive().await;
+        let _ = tx.write(msg.as_bytes()).await;
+    }
+}
