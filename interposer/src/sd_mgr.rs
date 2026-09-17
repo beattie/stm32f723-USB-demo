@@ -151,8 +151,6 @@ pub async fn sd_task(
     cdet:  Peri<'static, embassy_stm32::peripherals::PE3>,
 ) {
     let cdet_pin = Input::new(cdet, Pull::None);
-    // let mut sd_hw = Sdmmc::new_1bit(sdmmc, dma, Irqs, clk, cmd, d0,
-    //                                 SdmmcConfig::default());
     let mut sd_hw = Sdmmc::new_4bit(sdmmc, dma, Irqs, clk, cmd,
                                     d0, d1, d2, d3,
                                     SdmmcConfig::default());
@@ -178,8 +176,7 @@ pub async fn sd_task(
 
         // ── Phase 2: initialise card ──────────────────────────────────────────
         let mut dev = match StorageDevice::new_sd_card(
-                // Hertz(400_000) for testing Hertz(12_000_000) is more normal
-                &mut sd_hw, &mut cmd_block, Hertz(400_000)).await {
+                &mut sd_hw, &mut cmd_block, Hertz(24_000_000)).await {
             Ok(dev) => dev,
             Err(e)  => {
                 serial_log!("SD: init failed: {:?}\r\n",
