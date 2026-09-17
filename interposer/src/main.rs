@@ -83,6 +83,15 @@ use embedded_graphics::text::{Baseline, TextStyleBuilder};
 
 use panic_probe as _;
 
+#[macro_export]
+macro_rules! serial_log {
+    ($($arg:tt)*) => {{
+        let mut msg: heapless::String<80> = heapless::String::new();
+        core::fmt::write(&mut msg, core::format_args!($($arg)*)).ok();
+        crate::SERIAL_CHANNEL.try_send(msg).ok();
+    }};
+}
+
 mod msc;
 static MSC:         StaticCell<msc::Msc<'static, HsDriver>> = StaticCell::new();
 static MSC_CONTROL: StaticCell<msc::MscControl>             = StaticCell::new();
@@ -102,7 +111,7 @@ enum DisplayCmd {
 static DISPLAY_CHANNEL: Channel<CriticalSectionRawMutex, DisplayCmd, 4> =
         Channel::new();
 
-static SERIAL_CHANNEL: Channel<CriticalSectionRawMutex,
+pub static SERIAL_CHANNEL: Channel<CriticalSectionRawMutex,
         heapless::String<80>, 8> = Channel::new();
 
 #[derive(Clone, Copy)]
@@ -221,10 +230,8 @@ async fn main(spawner: Spawner) {
     ).unwrap();
     let (tx, _rx) = usart.split();
 
-    let mut msg: heapless::String<80> = heapless::String::new();
-    write!(msg, "[boot]\r\n").ok();
-    SERIAL_CHANNEL.send(msg).await;
-
+    serial_log!("[boot]\r\n");
+    
     spawner.spawn(usart_write_task(tx).unwrap());
 
     info!("STM32F723 Embassy bringup — SYSCLK=216MHz");

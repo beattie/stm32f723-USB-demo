@@ -18,6 +18,7 @@ use embassy_time::Timer;
 
 use crate::msc::SdAccess;
 use crate::Irqs;
+use crate::serial_log;
 
 // ── Card state (read by MscProxy and msc_task) ────────────────────────────────
 
@@ -144,13 +145,17 @@ pub async fn sd_task(
     clk:   Peri<'static, embassy_stm32::peripherals::PC12>,
     cmd:   Peri<'static, embassy_stm32::peripherals::PD2>,
     d0:    Peri<'static, embassy_stm32::peripherals::PC8>,
-    _d1:   Peri<'static, embassy_stm32::peripherals::PC9>,
-    _d2:   Peri<'static, embassy_stm32::peripherals::PC10>,
-    _d3:   Peri<'static, embassy_stm32::peripherals::PC11>,
+    d1:    Peri<'static, embassy_stm32::peripherals::PC9>,
+    d2:    Peri<'static, embassy_stm32::peripherals::PC10>,
+    d3:    Peri<'static, embassy_stm32::peripherals::PC11>,
     cdet:  Peri<'static, embassy_stm32::peripherals::PE3>,
 ) {
     let cdet_pin = Input::new(cdet, Pull::None);
-    let mut sd_hw = Sdmmc::new_1bit(sdmmc, dma, Irqs, clk, cmd, d0, SdmmcConfig::default());
+    // let mut sd_hw = Sdmmc::new_1bit(sdmmc, dma, Irqs, clk, cmd, d0,
+    //                                 SdmmcConfig::default());
+    let mut sd_hw = Sdmmc::new_4bit(sdmmc, dma, Irqs, clk, cmd,
+                                    d0, d1, d2, d3,
+                                    SdmmcConfig::default());
     let mut cmd_block = CmdBlock::new();
 
     loop {
@@ -173,9 +178,13 @@ pub async fn sd_task(
 
         // ── Phase 2: initialise card ──────────────────────────────────────────
         let mut dev = match StorageDevice::new_sd_card(
-                &mut sd_hw, &mut cmd_block, Hertz(12_000_000)).await {
+                // Hertz(400_000) for testing Hertz(12_000_000) is more normal
+                &mut sd_hw, &mut cmd_block, Hertz(400_000)).await {
             Ok(dev) => dev,
             Err(e)  => {
+                serial_log!("SD: init failed: {:?}\r\n",
+                            defmt::Debug2Format(&e));
+
                 info!("SD: init failed: {:?}", e);
                 Timer::after_millis(500).await;
                 continue;
@@ -184,6 +193,7 @@ pub async fn sd_task(
         let sectors = (dev.card().size() / 512) as u32;
         CAPACITY_SECTORS.store(sectors, Ordering::Relaxed);
         CARD_PRESENT.store(true, Ordering::Relaxed);
+        serial_log!("SD: {} sectors ready\r\n", sectors);
         info!("SD: {} sectors ready", sectors);
         fat_list_root(&mut dev).await;
         // Credentials loaded at boot via ARM_SIGNAL=true from main.
@@ -219,6 +229,7 @@ pub async fn sd_task(
                 }
                 Either3::Second(_) => {
                     if cdet_pin.is_high() {
+                        serial_log!("SD: card removed\r\n");
                         info!("SD: card removed");
                         crate::msc::CARD_REMOVED.signal(());
                         clear_credentials();
