@@ -1,6 +1,7 @@
 use core::num::NonZeroU8;
 use defmt::info;
 use crate::sd_mgr::{cred_count, get_cred};
+use crate::serial_log;
 
 // HID keycodes
 const HID_SCROLL_LOCK: u8 = 0x47;
@@ -78,6 +79,8 @@ fn navigate_to(c: usize, erase: usize) -> (Mode, PmEffect) {
             cred.label, cred.username);
     if cred.label.is_empty() {
         let mode = Mode::PmTypeUser(c);
+        serial_log!("[mode]{}\r\n", mode.label());
+        serial_log!("[str]{}\r\n", cred.username);
         (mode, PmEffect {
             forward:   false, erase,
             text:      cred.username,
@@ -88,6 +91,7 @@ fn navigate_to(c: usize, erase: usize) -> (Mode, PmEffect) {
         })
     } else {
         let mode = Mode::PmSelect(c);
+        serial_log!("[mode]{}\r\n", mode.label());
         (mode, PmEffect {
             forward:   false, erase,
             text:      cred.label,
@@ -121,6 +125,7 @@ impl PmState {
                     self.mode = mode;
                     return eff;
                 } else if key(HID_PAUSE) {
+                    serial_log!("[mode]WP_TOGGLE\r\n");
                     return PmEffect {
                         forward: false, erase: 0, text: "",
                         send_key: None, toggle_wp: true,
@@ -137,6 +142,8 @@ impl PmState {
                     // Cancel: erase site label, return to Passthrough
                     let erase = get_cred(cursor).map_or(0, |e| e.label.len());
                     self.mode = Mode::Passthrough;
+                    serial_log!("[bs:{}]\r\n", erase);
+                    serial_log!("[mode]{}\r\n", self.mode.label());
                     return PmEffect {
                         forward:   false, erase, text: "",
                         send_key:  None,
@@ -161,6 +168,9 @@ impl PmState {
                     // Select: erase site label, type username
                     let erase = get_cred(cursor).map_or(0, |e| e.label.len());
                     self.mode = Mode::PmTypeUser(cursor);
+                    serial_log!("[bs:{}]\r\n", erase);
+                    serial_log!("[mode]{}\r\n", self.mode.label());
+                    serial_log!("[str]{}\r\n", get_cred(cursor).map_or("", |e| e.username));
                     return PmEffect {
                         forward:   false, erase,
                         text:      get_cred(cursor).map_or("", |e| e.username),
@@ -180,6 +190,8 @@ impl PmState {
                     // Cancel: erase username, return to Passthrough
                     let erase = get_cred(cursor).map_or(0, |e| e.username.len());
                     self.mode = Mode::Passthrough;
+                    serial_log!("[bs:{}]\r\n", erase);
+                    serial_log!("[mode]{}\r\n", self.mode.label());
                     return PmEffect {
                         forward:   false, erase, text: "",
                         send_key:  None,
@@ -211,6 +223,8 @@ impl PmState {
                         self.mode = Mode::PmTypePass(cursor);
                         get_cred(cursor).map_or("", |e| e.display)
                     };
+                    serial_log!("[{}]\r\n", if tab { "tab" } else { "enter" });
+                    serial_log!("[mode]{}\r\n", self.mode.label());
                     return PmEffect {
                         forward:   false, erase: 0, text: "",
                         send_key:  Some(send_key),
@@ -228,6 +242,7 @@ impl PmState {
                 if key(HID_SCROLL_LOCK) {
                     // Cancel: don't erase — avoid revealing password length
                     self.mode = Mode::Passthrough;
+                    serial_log!("[mode]{}\r\n", self.mode.label());
                     return PmEffect {
                         forward:   false, erase: 0, text: "",
                         send_key:  None,
@@ -239,6 +254,9 @@ impl PmState {
                 if advance {
                     // Confirm: type password then send Tab/Enter
                     self.mode = Mode::Passthrough;
+                    serial_log!("[str]***\r\n");
+                    serial_log!("[{}]\r\n", if tab { "tab" } else { "enter" });
+                    serial_log!("[mode]{}\r\n", self.mode.label());
                     return PmEffect {
                         forward:   false, erase: 0,
                         text:      get_cred(cursor).map_or("", |e| e.password),
