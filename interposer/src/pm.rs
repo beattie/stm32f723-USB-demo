@@ -79,6 +79,7 @@ fn navigate_to(c: usize, erase: usize) -> (Mode, PmEffect) {
             cred.label, cred.username);
     if cred.label.is_empty() {
         let mode = Mode::PmTypeUser(c);
+        serial_log!("[bs:{}]\r\n", erase);
         serial_log!("[mode]{}\r\n", mode.label());
         serial_log!("[str]{}\r\n", cred.username);
         (mode, PmEffect {
@@ -91,7 +92,9 @@ fn navigate_to(c: usize, erase: usize) -> (Mode, PmEffect) {
         })
     } else {
         let mode = Mode::PmSelect(c);
+        serial_log!("[bs:{}]\r\n", erase);
         serial_log!("[mode]{}\r\n", mode.label());
+        serial_log!("[str]{}\r\n", cred.label);
         (mode, PmEffect {
             forward:   false, erase,
             text:      cred.label,
