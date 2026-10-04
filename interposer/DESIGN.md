@@ -164,6 +164,23 @@ password=secret
 ```
 No label, empty username — device types nothing on activation. Enter sends Enter to host (submits a manually-typed command or is ignored at a password prompt) → Enter types password. A general-purpose building block.
 
+**Password-only with silent prompt (`read -s`):**
+```ini
+[xmr wallet]
+password=chartbodyarmyalone
+```
+Used for programs that prompt for a password with echo suppressed (e.g. `read -s -p "Password: "`, `su`, `sudo`). The current Enter/Tab advance from PM_TYPE_USER sends a key to the host before the password — this is fatal for `read -s` because the host consumes it as the (empty) password input before the actual password arrives.
+
+**Known issue:** the PM_TYPE_USER → PM_TYPE_PASS transition always emits Enter or Tab to the host. For `read -s` prompts this is wrong.
+
+**Proposed fix:** add a dedicated "advance without sending key" gesture — candidate is **Right arrow** in PM_TYPE_USER state. Right arrow would advance to PM_TYPE_PASS without emitting any keystroke to the host. Up/Down navigation still works (with BS erase); the LCD is ground truth since the host field has no echo. Enter/Tab advance remains for web form use.
+
+State machine change needed:
+- `PM_TYPE_USER`: Right arrow → PM_TYPE_PASS (no key sent to host)
+- `PM_TYPE_USER`: Enter/Tab → send Enter/Tab to host → PM_TYPE_PASS (existing web form path)
+
+**Open question:** verify that `read -s` correctly processes BS (backspace) keystrokes to erase unseen typed characters when navigating Up/Down between credentials. If `read -s` ignores BS, Up/Down navigation is not safe in this mode and a different erase strategy is needed.
+
 After encryption stored as `password.sec`.
 
 ---
