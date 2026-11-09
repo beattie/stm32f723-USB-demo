@@ -231,6 +231,35 @@ PASSTHROUGH
 **Secure file transfer:**
 1. User selects `.sec` file on display
 2. Device decrypts to RAM (size limited by available RAM — ~200KB usable)
+
+**Secure export via public-key handoff:**
+
+Motivation: making a `.sec` file available as plaintext on the SD (even temporarily) creates a window where it can be copied. For high-value secrets — Monero seed phrases, recovery codes — plaintext should never appear on the SD at all. Instead the device acts as a decryption oracle that re-encrypts the plaintext bound to a specific recipient.
+
+Protocol:
+1. Host generates or reuses a keypair — private key never leaves the host
+2. Host writes its public key to a well-known file on the SD (e.g. `HOST.pub`) while device is disarmed (WP=false, MSC writable)
+3. User enters unlock passphrase on keyboard → device arms, decrypts vault into RAM
+4. User selects a credential or file for export via device UI
+5. Device re-encrypts the plaintext with the host public key → writes `EXPORT.enc` to SD
+6. Host reads `EXPORT.enc` via MSC and decrypts with its private key
+7. Device wipes `EXPORT.enc` on timeout, explicit confirm, or card removal
+
+Security properties:
+- Plaintext never appears on the SD — `EXPORT.enc` is useless without the host's private key
+- Anyone who copies `EXPORT.enc` from the SD gets an encrypted blob bound to one host
+- If the host is compromised, the attacker still needs the private key to decrypt
+- The device never needs to trust the host — it only needs the public key
+
+Suitable for:
+- Monero seed phrases (never type to host via HID — use this instead)
+- Wallet recovery data
+- TOTP seeds
+- Any secret where HID typing is unacceptable
+
+**Key format:** Ed25519 or X25519 public key in a simple binary or PEM file. X25519 is the natural fit — ChaCha20-Poly1305 with an ECDH-derived key (X25519 + HKDF) is a standard construction (used by age, libsodium). RustCrypto has `x25519-dalek` and `hkdf`.
+
+**Credential schema addition:** a `secret=` field that is stored encrypted but never sent via HID — only available via secure export or displayed on LCD. Distinct from `password=` which is intended for HID typing.
 3. Device creates `PLAIN.TXT` on FAT, writes plaintext
 4. Host reads file normally (no special software)
 5. After timeout (e.g. 60s) or explicit lock: device overwrites `PLAIN.TXT` with zeros, deletes it
@@ -344,6 +373,24 @@ The transition from Phase 1 to Phase 2 requires no changes to the PM state machi
 ---
 
 ## Future Features
+
+### URL-Based Credential Lookup
+
+The interposer has no direct inbound channel from the host — HID is output-only and the LED state (Num Lock, Caps Lock, Scroll Lock) provides only 3 bits. The MSC volume is the practical reverse channel.
+
+**Proposed flow:**
+1. Host-side browser extension (or script) writes current URL to a well-known file on the SD — e.g. `LOOKUP.TXT`
+2. User presses Pause to arm the device
+3. During credential load, interposer reads `LOOKUP.TXT` and pre-selects the best-matching credential
+4. User confirms with Scroll Lock → Enter → Enter as normal
+
+**WP timing works naturally:** the SD is writable while disarmed, so the URL can be written freely. On arm (Pause), WP goes true and the pre-selected credential is ready. No new firmware state, no new hardware.
+
+**Host-side implementation:** a small browser extension that writes the active tab URL to the SD on a keyboard shortcut, or a script triggered from a password manager workflow.
+
+**Note:** `LOOKUP.TXT` is visible to the host and reflects browsing activity — treat it as non-sensitive metadata, or wipe it on arm.
+
+---
 
 ### FIDO2 / WebAuthn
 
