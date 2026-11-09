@@ -88,14 +88,67 @@ line remains `IPCRED` and save as plain text (not rich text or Word format).
 
 ## Using the interposer
 
-*(Password manager workflow — to be documented when implemented.)*
+### Arming and disarming
 
-The `Pause` key on the keyboard arms and disarms the device. When armed:
+The `Pause` key arms and disarms the device:
 
-- Credentials are loaded into the device from this card.
-- The SD card is write-protected over USB — the PC cannot modify `CRED.TXT`.
-- Pressing `Pause` again disarms the device, clears credentials from memory,
-  and re-enables USB write access to the card.
+- **Arm** (`Pause`): credentials are loaded from `CRED.TXT` into device RAM.
+  The SD card becomes write-protected over USB — the PC cannot modify files.
+- **Disarm** (`Pause` again): credentials are wiped from RAM and USB write
+  access to the card is restored.
 
-Credential selection and typing is performed via the keyboard display and
-function keys — see device documentation when available.
+The device performs a brief USB disconnect (~1.5s) on each Pause to ensure
+the host remounts with the correct read-only or read-write state.
+
+---
+
+### Typing credentials
+
+With the device armed and a credential entry selected:
+
+1. **Activate** — press `Scroll Lock`. The device enters credential selection
+   mode. If the credential has a `label=` field, it is typed into the current
+   host input field as a navigation hint.
+
+2. **Navigate** — press `Up` / `Down` to move between credentials. The
+   previous label is erased and the new one typed as you navigate. The device
+   display shows the current credential name.
+
+3. **Select** — press `Enter` or `Tab`. The label is erased and the
+   `username=` is typed. `Tab` moves the host's focus to the next field
+   (typical for web forms); `Enter` submits (typical for shell prompts).
+
+4. **Send password** — press `Enter` or `Tab` again. The `password=` is typed
+   followed by the same key, completing the login.
+
+5. **Cancel** — press `Scroll Lock` at any point to abort and erase whatever
+   the device has typed into the host field.
+
+---
+
+### Credential patterns
+
+**Web login (label + username + password):**
+```
+[https://github.com/]
+label=github.com
+username=beattie
+password=s3cr3t
+```
+Scroll Lock → navigate (label visible) → Enter (types username) → Enter (types password).
+
+**Shell command + password** (e.g. `slogin`, `sudo`):
+```
+[slogin eris]
+label=slogin user@eris
+username=slogin user@eris
+password=s3cr3t
+```
+Scroll Lock → Enter (submits command) → Enter (types password at prompt).
+
+**Password-only** (no username field):
+```
+[Wallet password]
+password=correct-horse-battery-staple
+```
+Scroll Lock → Enter → Enter (types password). Useful for `su`, `sudo`, wallet CLI tools.
