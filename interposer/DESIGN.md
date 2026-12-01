@@ -171,13 +171,24 @@ password=chartbodyarmyalone
 ```
 Used for programs that prompt for a password with echo suppressed (e.g. `read -s -p "Password: "`, `su`, `sudo`). The current Enter/Tab advance from PM_TYPE_USER sends a key to the host before the password — this is fatal for `read -s` because the host consumes it as the (empty) password input before the actual password arrives.
 
-**Known issue:** the PM_TYPE_USER → PM_TYPE_PASS transition always emits Enter or Tab to the host. For `read -s` prompts this is wrong.
+**Known issue:** the PM_TYPE_USER → PM_TYPE_PASS transition always emits Enter or Tab to the host. For `read -s` prompts this is wrong — the host consumes the inter-field key as the (empty) password input before the actual password arrives.
 
-**Proposed fix:** add a dedicated "advance without sending key" gesture — candidate is **Right arrow** in PM_TYPE_USER state. Right arrow would advance to PM_TYPE_PASS without emitting any keystroke to the host. Up/Down navigation still works (with BS erase); the LCD is ground truth since the host field has no echo. Enter/Tab advance remains for web form use.
+**Proposed fix:** when `username=` is empty, suppress the inter-field key entirely. No Right arrow hack or state machine restructuring needed — just make `send_key: None` in PmTypeUser advance when username is empty.
 
-State machine change needed:
-- `PM_TYPE_USER`: Right arrow → PM_TYPE_PASS (no key sent to host)
-- `PM_TYPE_USER`: Enter/Tab → send Enter/Tab to host → PM_TYPE_PASS (existing web form path)
+```rust
+send_key: if get_cred(cursor).map_or(true, |e| e.username.is_empty()) {
+    None
+} else {
+    Some(send_key)
+},
+```
+
+This also covers Windows lock screen and similar single-field password prompts. A credential with no label and no username:
+```ini
+[Windows AWS]
+password=mywindowspassword
+```
+Gives: Scroll Lock → navigate → Enter (nothing typed, no key sent) → Enter (types password + Enter).
 
 **Open question:** verify that `read -s` correctly processes BS (backspace) keystrokes to erase unseen typed characters when navigating Up/Down between credentials. If `read -s` ignores BS, Up/Down navigation is not safe in this mode and a different erase strategy is needed.
 
