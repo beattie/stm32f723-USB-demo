@@ -134,7 +134,31 @@ password=correct-horse-battery
 - Blank lines between entries are ignored
 - `comments=` is optional — terminated by the next field or section header
 
-**Known fields:** `label`, `username`, `password`, `comments`
+**Known fields:** `label`, `username`, `password`, `comments`, `quick`
+
+**`quick=N` (0–9):** marks a credential as a quick-access slot. Quick entries are placed at the top of CRED.TXT by convention (not enforced). Two traversal modes over the same array:
+- **ScrollLock + digit N:** linear scan from top, selects entry with `quick=N`. Entries at the top = fast find.
+- **Up/Down navigation:** linear scan skipping any entry with a `quick=` field.
+
+Quick-access example:
+```ini
+IPCRED
+
+[Windows AWS]
+quick=0
+password=mywindowspassword
+
+[github.com]
+quick=1
+label=github.com
+username=beattie
+password=s3cr3t
+
+[some normal site]
+label=example.com
+username=foo
+password=bar
+```
 
 ### Credential Patterns
 
