@@ -165,6 +165,26 @@ Pictures/   board photos
 - [ ] **LED PWM**: PE9/PE11/PE13 are TIM1 CH1/2/3 (AF1) — PWM brightness control possible if global dimming is wanted.
 - [ ] **User button (SW3)**: add a momentary pushbutton with dual-diode OR isolation to both BOOT0 and a free GPIO (e.g. PB9). Circuit: SW3 drives a junction node; D_BOOT0 (anode→junction, cathode→BOOT0) and D_GPIO (anode→junction, cathode→GPIO) route the button press to each signal independently. Pull-downs on both BOOT0 and GPIO. Pressing SW3 drives both BOOT0 and GPIO high; the diodes prevent either signal from back-driving the other, so GPIO output state cannot affect BOOT0. Assembly-time selection: populate both diodes for normal use (button = BOOT0 trigger + firmware-readable user button); omit D_BOOT0 to make it a GPIO-only button with no DFU trigger risk; omit D_GPIO for BOOT0-only. Note: this circuit does NOT allow software to assert BOOT0 via GPIO — the diodes are oriented to prevent that. A direct GPIO→BOOT0 connection (no diode, or reversed diode) would be needed for software-driven BOOT0 selection, at the cost of losing isolation.
 
+  ```
+                     VDD (3.3V)
+                       │
+                    [Button]
+                       │
+              ┌────────┴────────┐
+              ▼ (D1)            ▼ (D2)
+            ──┴──             ──┴──
+              │                 │
+              ├────► BOOT0      ├────► GPIO_IN
+              │                 │
+            [10kΩ]            [10kΩ]
+              │                 │
+             GND               GND
+  ```
+
+  Pressing the button pulls both BOOT0 and GPIO_IN high through Schottky diodes (BAT54C packages both diodes in a single SOT-23 footprint). When released, the 10 kΩ pull-downs hold both lines cleanly at GND.
+
+  **Firmware tip**: Keep GPIO_IN configured as a high-impedance input (no pull), and ignore the button state for the first few milliseconds after boot so holding it to enter the bootloader does not trigger an unintended UI action.
+
 ## Security Model
 
 ### Threat model
