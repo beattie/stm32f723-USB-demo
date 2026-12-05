@@ -15,6 +15,7 @@ use heapless::String;
 use embassy_futures::select::{select, Either};
 
 use embassy_stm32::Peri;
+use embassy_stm32::exti::ExtiInput;
 use embassy_stm32::gpio::{AfType, Flex, Level, Output, OutputType};
 // rename Speed to avoid clash with USB Speed:
 use embassy_stm32::gpio::Speed as GpioSpeed;
@@ -184,6 +185,7 @@ bind_interrupts!(struct Irqs {
             embassy_stm32::peripherals::DMA1_CH6>;
     DMA1_STREAM5 => embassy_stm32::dma::InterruptHandler<
             embassy_stm32::peripherals::DMA1_CH5>;
+    EXTI9_5 => embassy_stm32::exti::InterruptHandler<embassy_stm32::interrupt::typelevel::EXTI9_5>;
 });
 
 #[embassy_executor::main]
@@ -330,6 +332,7 @@ async fn main(spawner: Spawner) {
                                p.PA15).unwrap());
     info!("display spawned");
     spawner.spawn(disconnect_task().unwrap());
+    spawner.spawn(button_task(p.PB8, p.EXTI8).unwrap());
     spawner.spawn(kbd_task(controller, handle, p.PB0, hid_writer).unwrap());
     info!("keyboard spawned");
 
@@ -505,6 +508,32 @@ async fn kbd_task(
                 }
             }
         }
+    }
+}
+
+/// SW3 user button (PB8, pin 95) — toggles WP state, same as Pause key.
+/// 200ms boot delay prevents a bootloader-entry button hold from triggering
+/// an unintended WP toggle. Safe on v0.2 (no hardware button): PB8 stays
+/// low via pull-down and the task waits indefinitely.
+#[embassy_executor::task]
+async fn button_task(
+    pb8:  Peri<'static, embassy_stm32::peripherals::PB8>,
+    exti8: Peri<'static, embassy_stm32::peripherals::EXTI8>,
+) {
+    Timer::after_millis(200).await;
+    let mut button = ExtiInput::new(pb8, exti8, Pull::Down, Irqs);
+    loop {
+        button.wait_for_rising_edge().await;
+        Timer::after_millis(50).await; // debounce
+        if button.is_high() {
+            let new_wp = !msc::WP_STATE.load(Ordering::Relaxed);
+            msc::WP_STATE.store(new_wp, Ordering::Relaxed);
+            LED_CMD.signal(LedCmd::WriteProtect(new_wp));
+            sd_mgr::ARM_SIGNAL.signal(new_wp);
+            WP_TOGGLE.signal(());
+            serial_log!("[SW3] WP={}\r\n", new_wp);
+        }
+        button.wait_for_falling_edge().await;
     }
 }
 
