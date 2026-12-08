@@ -77,7 +77,20 @@ fn navigate_to(c: usize, erase: usize) -> (Mode, PmEffect) {
     let cred = get_cred(c).unwrap();
     info!("navigate_to: c={} erase={} label={} username={}", c, erase,
             cred.label, cred.username);
-    if cred.label.is_empty() {
+    if cred.label.is_empty() && cred.username.is_empty() {
+        // Password-only entry: skip straight to PmTypePass
+        let mode = Mode::PmTypePass(c);
+        serial_log!("[bs:{}]\r\n", erase);
+        serial_log!("[mode]{}\r\n", mode.label());
+        (mode, PmEffect {
+            forward:   false, erase,
+            text:      "",
+            send_key:  None,
+            toggle_wp: false,
+            disp28:    Some(mode.label()),
+            disp36:    Some(cred.display),
+        })
+    } else if cred.label.is_empty() {
         let mode = Mode::PmTypeUser(c);
         serial_log!("[bs:{}]\r\n", erase);
         serial_log!("[mode]{}\r\n", mode.label());
@@ -216,7 +229,9 @@ impl PmState {
                     return eff;
                 }
                 if advance {
-                    // Advance: send Tab/Enter to move host to password field
+                    // Advance: send Tab/Enter to move host to password field,
+                    // unless username is empty (already in password field).
+                    let empty_user = get_cred(cursor).map_or(true, |e| e.username.is_empty());
                     let disp = if key(HID_ENTER) &&
                             get_cred(cursor).map_or(true,
                                                 |e| e.password.is_empty()) {
@@ -230,7 +245,7 @@ impl PmState {
                     serial_log!("[mode]{}\r\n", self.mode.label());
                     return PmEffect {
                         forward:   false, erase: 0, text: "",
-                        send_key:  Some(send_key),
+                        send_key:  if empty_user { None } else { Some(send_key) },
                         toggle_wp: false,
                         disp28:    Some(self.mode.label()),
                         disp36:    Some(disp),
