@@ -458,6 +458,7 @@ async fn kbd_task(
                                 r[2] = code;
                                 let _ = hid.write(&r).await;
                                 let _ = hid.write(&[0u8; 8]).await;
+                                Timer::after_millis(10).await;
                             }
                         }
                         // Send Tab or Enter if requested
