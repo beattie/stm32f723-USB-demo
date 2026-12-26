@@ -186,6 +186,8 @@ Pictures/   board photos
 
   **Firmware tip**: Keep GPIO_IN configured as a high-impedance input (no pull), and ignore the button state for the first few milliseconds after boot so holding it to enter the bootloader does not trigger an unintended UI action.
 
+- [ ] **Display header (dual-row, adaptable)**: replace single-row display header with two parallel rows of 0.1" through-hole pins. Inner row connects to STM32 SPI1 signals (VCC, GND, SCK, MOSI, CS, DC, RST, BL); outer row is the display-side connector. Default traces connect inner↔outer straight-through. Any pin can be remapped by cutting the trace between the rows and bridging to the correct inner pin with a wire — accommodates different display module pinouts without board respins. Larger header (8-pin × 2 rows) also provides stronger mechanical support for a display module plugged in directly. Target: Adafruit ST7789 or ST7735 SPI module with right-angle header soldered to the display PCB, plugging vertically into the board so the screen faces the user. ST7789 preferred — same SPI interface as ST7735, supports larger/higher-res panels if display is upgraded later. No I2C option pursued: no free hardware I2C pin pair available (I2C1 SCL options PB6/PB8 conflict with RGB LED and SW3; I2C2 PB10/PB11 reserved for USART3 DFU header; I2C3 SDA PC9 conflicts with SD).
+
 ## Security Model
 
 ### Threat model
