@@ -487,6 +487,81 @@ RAM is the harder constraint. Argon2id memory parameter and crypto buffers compe
 
 ---
 
+---
+
+## WIP: Public-Key Credential Encryption (Alternative Design)
+
+> **Status: Work in progress — not committed.** This is an alternative to the Argon2id + device secret scheme above. The two approaches are mutually exclusive; this section captures the idea for future evaluation.
+
+### Motivation
+
+The Argon2id scheme requires a passphrase entry mechanism on the device (keyboard input, masked display). The public-key scheme eliminates that requirement: all encryption/decryption is automatic, bound to the device hardware, with no user secret needed at runtime.
+
+Additionally, the public-key scheme allows offline encryption of new credentials without the device — only the public key (stored on the SD) is needed to add a new encrypted entry.
+
+### Key Scheme (X25519)
+
+At **SD initialization** (first time a blank SD is inserted):
+
+- Device generates an X25519 keypair using the hardware TRNG
+- **Private key**: stored in MCU flash (dedicated sector, RDP Level 1 protected) — never exposed over any interface
+- **Public key**: written to `KEY.PUB` on the SD — readable by anyone
+
+Encryption uses hybrid construction: X25519 ephemeral ECDH + ChaCha20-Poly1305 (same as `age` file encryption). RustCrypto has compatible no_std crates (`x25519-dalek`, `chacha20poly1305`).
+
+### In-Place Credential Encryption
+
+CRED.TXT remains a human-readable text file. Unencrypted password fields are tagged with no prefix; encrypted fields use `enc:`:
+
+```ini
+[github.com]
+username=beattie
+password=hunter2               ← plaintext — user-written, "new"
+
+[aws-windows]
+username=
+password=enc:nonce:ciphertext  ← encrypted in place by interposer
+```
+
+**At arm time** (Pause / SW3), during the existing USB soft-disconnect window:
+
+1. Read CRED.TXT
+2. Find any `password=` entries without `enc:` prefix
+3. Encrypt each with the device public key
+4. Write CRED.TXT back with `password=enc:...` fields
+5. Load decrypted credentials into RAM as usual
+6. Reconnect USB (RO)
+
+### Workflow — No Host Software Required
+
+1. Disarm (Pause) → USB remounts RW
+2. User opens CRED.TXT in any text editor, adds plaintext entry
+3. Save, close editor
+4. Arm (Pause) → interposer detects plaintext field, encrypts it, remounts RO
+5. Done — CRED.TXT now contains the encrypted entry; device can type it
+
+### Offline Encryption (host only, no device)
+
+Using `KEY.PUB` from the SD and a compatible tool (e.g. `age`), a user can pre-encrypt a password field on any machine and paste the `enc:` ciphertext directly into CRED.TXT. No device present required.
+
+### Offline Decryption
+
+Not required for normal operation. Options:
+
+- **One-time key export**: device exports the private key via a special UI gesture; user stores it securely; standard `age -d` decrypts offline
+- **Passphrase-protected export**: private key is exported encrypted under a passphrase — adds a user secret only when needed for offline access, not at runtime
+
+### Open Questions (WIP)
+
+- **SD initialization trigger**: how does the device know an SD is "new" vs. one that belongs to a different device? Proposal: check for `KEY.PUB`; if absent, generate keypair and initialize.
+- **Multiple devices, one SD**: not supported in this scheme — private key is device-specific. A credential file encrypted to device A's public key cannot be decrypted by device B. Cross-device sharing requires re-encryption or key export.
+- **Private key rotation**: if the MCU is replaced, the private key is lost. No recovery path without a prior export. Needs UX for backup/export at provisioning time.
+- **`enc:` format**: exact encoding of nonce + ciphertext in the `enc:` field (Base64? hex? length-prefixed?). Must be text-safe for the INI-style CRED.TXT format.
+- **Passphrase option**: device-bound-only key means anyone who can read MCU flash (SWD + RDP bypass) decrypts everything. An optional passphrase as a second factor (derive final key from X25519 shared secret + Argon2id(passphrase)) would address this, at the cost of requiring passphrase entry on arm.
+- **Comparison with existing design**: existing design uses a monolithic encrypted `password.sec`; this scheme keeps CRED.TXT as a text file with per-field encryption. Per-field is more transparent but leaks metadata (labels, usernames, structure). Monolithic hides everything.
+
+---
+
 ## Open Questions
 
 1. **Argon2id memory parameter** — 256KB RAM leaves very little headroom after firmware stack/data. May need PBKDF2 instead, with a stronger passphrase requirement.
