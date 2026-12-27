@@ -72,6 +72,8 @@ pub struct Msc<'d, D: Driver<'d>> {
     ep_in:         D::EndpointIn,
     sense:         SenseState,
     write_protect: bool,
+    prev_scsi:     u8,
+    in_dots:       bool,
 }
 
 pub trait SdAccess {
@@ -92,7 +94,8 @@ impl<'d, D: Driver<'d>> Msc<'d, D> {
             let ep_in  = alt.endpoint_bulk_in(None, 512);
             (ep_out, ep_in)
         };
-        Self { ep_out, ep_in, sense: SenseState::UnitAttention, write_protect: true }
+        Self { ep_out, ep_in, sense: SenseState::UnitAttention, write_protect: true,
+               prev_scsi: 0xFF, in_dots: false }
     }
 
     pub async fn run<S: SdAccess>(&mut self, sd: &mut S) {
@@ -218,6 +221,15 @@ impl<'d, D: Driver<'d>> Msc<'d, D> {
     async fn handle_scsi<S: SdAccess>
             (&mut self, cb: &[u8], flags: u8, length: u32, sd: &mut S) -> u8 {
         if cb.is_empty() { return CSW_FAIL; }
+        if cb[0] == self.prev_scsi {
+            serial_log!(".");
+            self.in_dots = true;
+        } else {
+            if self.in_dots { serial_log!("\r\n"); }
+            serial_log!("[scsi {:02x}]\r\n", cb[0]);
+            self.prev_scsi = cb[0];
+            self.in_dots = false;
+        }
         // Standard SCSI: UnitAttention blocks all commands except INQUIRY
         // and REQUEST_SENSE.  This causes the host's block layer to
         // immediately do error recovery (REQUEST_SENSE → sd_revalidate_disk)
@@ -230,6 +242,7 @@ impl<'d, D: Driver<'d>> Msc<'d, D> {
         {
             // Drain data-out payload before failing so the BOT stream stays
             // intact — otherwise the next CBW read sees write data instead.
+            serial_log!("[scsi {:02x} blk]\r\n", cb[0]);
             if !dir_in && length > 0 {
                 let mut buf = [0u8; 512];
                 let mut rem = length as usize;
@@ -384,6 +397,7 @@ impl<'d, D: Driver<'d>> Msc<'d, D> {
             }
             op => {
                 info!("MSC: unknown opcode {:02x}", op);
+                serial_log!("[scsi {:02x} unk]\r\n", op);
                 CSW_FAIL
             }
         }
