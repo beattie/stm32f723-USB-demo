@@ -43,23 +43,24 @@ impl Mode {
 /// Returned by handle_key; kbd_task executes fields in order:
 ///   forward → (or) erase → text → send_key → disp28 → disp36
 pub struct PmEffect {
-    pub forward:   bool,                    // pass received HID report to host
-    pub erase:     usize,                   // BS × n to erase chars from host field
-    pub toggle_wp: bool,                    // toggle Write Protect
-    pub text:      &'static str,            // then type this text character by character
-    pub send_key:  Option<u8>,              // then send this HID keycode (Tab or Enter)
-    pub disp28:    Option<&'static str>,    // update row 28 (mode label), None = no change
-    pub disp36:    Option<&'static str>,    // update row 36 (credential name), None = no change
+    pub forward:         bool,                    // pass received HID report to host
+    pub erase:           usize,                   // BS × n to erase chars from host field
+    pub toggle_wp:       bool,                    // toggle Write Protect
+    pub toggle_scsi_log: bool,                    // toggle SCSI serial logging
+    pub text:            &'static str,            // then type this text character by character
+    pub send_key:        Option<u8>,              // then send this HID keycode (Tab or Enter)
+    pub disp28:          Option<&'static str>,    // update row 28 (mode label), None = no change
+    pub disp36:          Option<&'static str>,    // update row 36 (credential name), None = no change
 }
 
 impl PmEffect {
     fn forward() -> Self {
-        Self { forward: true,  erase: 0, toggle_wp: false, text: "",
-                send_key: None, disp28: None, disp36: None }
+        Self { forward: true,  erase: 0, toggle_wp: false, toggle_scsi_log: false,
+               text: "", send_key: None, disp28: None, disp36: None }
     }
     fn swallow() -> Self {
-        Self { forward: false, erase: 0, toggle_wp: false, text: "",
-                send_key: None, disp28: None, disp36: None }
+        Self { forward: false, erase: 0, toggle_wp: false, toggle_scsi_log: false,
+               text: "", send_key: None, disp28: None, disp36: None }
     }
 }
 
@@ -83,12 +84,9 @@ fn navigate_to(c: usize, erase: usize) -> (Mode, PmEffect) {
         serial_log!("[bs:{}]\r\n", erase);
         serial_log!("[mode]{}\r\n", mode.label());
         (mode, PmEffect {
-            forward:   false, erase,
-            text:      "",
-            send_key:  None,
-            toggle_wp: false,
-            disp28:    Some(mode.label()),
-            disp36:    Some(cred.display),
+            forward: false, erase, text: "", send_key: None,
+            toggle_wp: false, toggle_scsi_log: false,
+            disp28: Some(mode.label()), disp36: Some(cred.display),
         })
     } else if cred.label.is_empty() {
         let mode = Mode::PmTypeUser(c);
@@ -96,12 +94,9 @@ fn navigate_to(c: usize, erase: usize) -> (Mode, PmEffect) {
         serial_log!("[mode]{}\r\n", mode.label());
         serial_log!("[str]{}\r\n", cred.username);
         (mode, PmEffect {
-            forward:   false, erase,
-            text:      cred.username,
-            send_key:  None,
-            toggle_wp: false,
-            disp28:    Some(mode.label()),
-            disp36:    Some(cred.display),
+            forward: false, erase, text: cred.username, send_key: None,
+            toggle_wp: false, toggle_scsi_log: false,
+            disp28: Some(mode.label()), disp36: Some(cred.display),
         })
     } else {
         let mode = Mode::PmSelect(c);
@@ -109,12 +104,9 @@ fn navigate_to(c: usize, erase: usize) -> (Mode, PmEffect) {
         serial_log!("[mode]{}\r\n", mode.label());
         serial_log!("[str]{}\r\n", cred.label);
         (mode, PmEffect {
-            forward:   false, erase,
-            text:      cred.label,
-            send_key:  None,
-            toggle_wp: false,
-            disp28:    Some(mode.label()),
-            disp36:    Some(cred.display),
+            forward: false, erase, text: cred.label, send_key: None,
+            toggle_wp: false, toggle_scsi_log: false,
+            disp28: Some(mode.label()), disp36: Some(cred.display),
         })
     }
 }
@@ -126,7 +118,7 @@ impl PmState {
 
     pub fn handle_key(&mut self, modifiers: u8,
                       keys: &[Option<NonZeroU8>], wp_on: bool) -> PmEffect {
-        let _ = modifiers;
+        let shift   = modifiers & 0x22 != 0;   // Left or Right Shift
         let key     = |code: u8| keys.iter().any(|k| k.map_or(false, |v| v.get() == code));
         let tab     = key(HID_TAB);
         let advance = tab || key(HID_ENTER);
@@ -141,10 +133,17 @@ impl PmState {
                     self.mode = mode;
                     return eff;
                 } else if key(HID_PAUSE) {
+                    if shift {
+                        return PmEffect {
+                            forward: false, erase: 0, text: "",
+                            send_key: None, toggle_wp: false, toggle_scsi_log: true,
+                            disp28: None, disp36: None,
+                        };
+                    }
                     serial_log!("[mode]WP_TOGGLE\r\n");
                     return PmEffect {
                         forward: false, erase: 0, text: "",
-                        send_key: None, toggle_wp: true,
+                        send_key: None, toggle_wp: true, toggle_scsi_log: false,
                         disp28: None, disp36: None,
                     };
                 }
@@ -161,11 +160,9 @@ impl PmState {
                     serial_log!("[bs:{}]\r\n", erase);
                     serial_log!("[mode]{}\r\n", self.mode.label());
                     return PmEffect {
-                        forward:   false, erase, text: "",
-                        send_key:  None,
-                        toggle_wp: false,
-                        disp28:    Some(self.mode.label()),
-                        disp36:    Some(""),
+                        forward: false, erase, text: "", send_key: None,
+                        toggle_wp: false, toggle_scsi_log: false,
+                        disp28: Some(self.mode.label()), disp36: Some(""),
                     };
                 }
                 if key(HID_UP) && cursor > 0 {
@@ -188,12 +185,12 @@ impl PmState {
                     serial_log!("[mode]{}\r\n", self.mode.label());
                     serial_log!("[str]{}\r\n", get_cred(cursor).map_or("", |e| e.username));
                     return PmEffect {
-                        forward:   false, erase,
-                        text:      get_cred(cursor).map_or("", |e| e.username),
-                        send_key:  None,
-                        toggle_wp: false,
-                        disp28:    Some(self.mode.label()),
-                        disp36:    Some(get_cred(cursor).map_or("", |e| e.display)),
+                        forward: false, erase,
+                        text: get_cred(cursor).map_or("", |e| e.username),
+                        send_key: None,
+                        toggle_wp: false, toggle_scsi_log: false,
+                        disp28: Some(self.mode.label()),
+                        disp36: Some(get_cred(cursor).map_or("", |e| e.display)),
                     };
                 }
                 PmEffect::swallow()
@@ -209,11 +206,9 @@ impl PmState {
                     serial_log!("[bs:{}]\r\n", erase);
                     serial_log!("[mode]{}\r\n", self.mode.label());
                     return PmEffect {
-                        forward:   false, erase, text: "",
-                        send_key:  None,
-                        toggle_wp: false,
-                        disp28:    Some(self.mode.label()),
-                        disp36:    Some(""),
+                        forward: false, erase, text: "", send_key: None,
+                        toggle_wp: false, toggle_scsi_log: false,
+                        disp28: Some(self.mode.label()), disp36: Some(""),
                     };
                 }
                 if key(HID_UP) && cursor > 0 {
@@ -244,11 +239,11 @@ impl PmState {
                     serial_log!("[{}]\r\n", if tab { "tab" } else { "enter" });
                     serial_log!("[mode]{}\r\n", self.mode.label());
                     return PmEffect {
-                        forward:   false, erase: 0, text: "",
-                        send_key:  if empty_user { None } else { Some(send_key) },
-                        toggle_wp: false,
-                        disp28:    Some(self.mode.label()),
-                        disp36:    Some(disp),
+                        forward: false, erase: 0, text: "",
+                        send_key: if empty_user { None } else { Some(send_key) },
+                        toggle_wp: false, toggle_scsi_log: false,
+                        disp28: Some(self.mode.label()),
+                        disp36: Some(disp),
                     };
                 }
                 PmEffect::swallow()
@@ -262,11 +257,9 @@ impl PmState {
                     self.mode = Mode::Passthrough;
                     serial_log!("[mode]{}\r\n", self.mode.label());
                     return PmEffect {
-                        forward:   false, erase: 0, text: "",
-                        send_key:  None,
-                        toggle_wp: false,
-                        disp28:    Some(self.mode.label()),
-                        disp36:    Some(""),
+                        forward: false, erase: 0, text: "", send_key: None,
+                        toggle_wp: false, toggle_scsi_log: false,
+                        disp28: Some(self.mode.label()), disp36: Some(""),
                     };
                 }
                 if advance {
@@ -276,12 +269,11 @@ impl PmState {
                     serial_log!("[{}]\r\n", if tab { "tab" } else { "enter" });
                     serial_log!("[mode]{}\r\n", self.mode.label());
                     return PmEffect {
-                        forward:   false, erase: 0,
-                        text:      get_cred(cursor).map_or("", |e| e.password),
-                        send_key:  Some(send_key),
-                        toggle_wp: false,
-                        disp28:    Some(self.mode.label()),
-                        disp36:    Some(""),
+                        forward: false, erase: 0,
+                        text: get_cred(cursor).map_or("", |e| e.password),
+                        send_key: Some(send_key),
+                        toggle_wp: false, toggle_scsi_log: false,
+                        disp28: Some(self.mode.label()), disp36: Some(""),
                     };
                 }
                 PmEffect::swallow()

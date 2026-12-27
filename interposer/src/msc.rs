@@ -12,6 +12,7 @@ use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::signal::Signal;
 
 pub static WP_STATE:     AtomicBool = AtomicBool::new(true);
+pub static SCSI_LOG:     AtomicBool = AtomicBool::new(true);
 pub static CARD_REMOVED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
 const CBW_SIGNATURE: u32 = 0x4342_5355; // "USBC" little-endian
@@ -221,14 +222,16 @@ impl<'d, D: Driver<'d>> Msc<'d, D> {
     async fn handle_scsi<S: SdAccess>
             (&mut self, cb: &[u8], flags: u8, length: u32, sd: &mut S) -> u8 {
         if cb.is_empty() { return CSW_FAIL; }
-        if cb[0] == self.prev_scsi {
-            serial_log!(".");
-            self.in_dots = true;
-        } else {
-            if self.in_dots { serial_log!("\r\n"); }
-            serial_log!("[scsi {:02x}]\r\n", cb[0]);
-            self.prev_scsi = cb[0];
-            self.in_dots = false;
+        if SCSI_LOG.load(Ordering::Relaxed) {
+            if cb[0] == self.prev_scsi {
+                serial_log!(".");
+                self.in_dots = true;
+            } else {
+                if self.in_dots { serial_log!("\r\n"); }
+                serial_log!("[scsi {:02x}]\r\n", cb[0]);
+                self.prev_scsi = cb[0];
+                self.in_dots = false;
+            }
         }
         // Standard SCSI: UnitAttention blocks all commands except INQUIRY
         // and REQUEST_SENSE.  This causes the host's block layer to
@@ -242,7 +245,7 @@ impl<'d, D: Driver<'d>> Msc<'d, D> {
         {
             // Drain data-out payload before failing so the BOT stream stays
             // intact — otherwise the next CBW read sees write data instead.
-            serial_log!("[scsi {:02x} blk]\r\n", cb[0]);
+            if SCSI_LOG.load(Ordering::Relaxed) { serial_log!("[scsi {:02x} blk]\r\n", cb[0]); }
             if !dir_in && length > 0 {
                 let mut buf = [0u8; 512];
                 let mut rem = length as usize;
@@ -397,7 +400,7 @@ impl<'d, D: Driver<'d>> Msc<'d, D> {
             }
             op => {
                 info!("MSC: unknown opcode {:02x}", op);
-                serial_log!("[scsi {:02x} unk]\r\n", op);
+                if SCSI_LOG.load(Ordering::Relaxed) { serial_log!("[scsi {:02x} unk]\r\n", op); }
                 CSW_FAIL
             }
         }

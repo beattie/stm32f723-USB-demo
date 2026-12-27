@@ -490,6 +490,11 @@ async fn kbd_task(
                             DISPLAY_CHANNEL.send(DisplayCmd::WriteLine(44, s)).await;
                         }
                     }
+                    if eff.toggle_scsi_log {
+                        let on = !msc::SCSI_LOG.load(Ordering::Relaxed);
+                        msc::SCSI_LOG.store(on, Ordering::Relaxed);
+                        serial_log!("[scsi log {}]\r\n", if on { "ON" } else { "OFF" });
+                    }
                     if eff.toggle_wp {
                         wp_state = !wp_state;
                         msc::WP_STATE.store(wp_state, core::sync::atomic::Ordering::Relaxed);
