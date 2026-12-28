@@ -137,7 +137,14 @@ Pictures/   board photos
 - [x] WP state transitions via USB soft-disconnect — Pause triggers DCTL.SDIS disconnect (1.5s) via disconnect_task; host unmounts cleanly and remounts RO or RW; keyboard passthrough unaffected 2026-09-09 (commit bbc5895)
 - [x] ARM_SIGNAL credential lifecycle — credentials loaded on arm, wiped on disarm or card removal; CARD_REMOVED signal for instant removal detection 2026-09-09
 - [x] SCSI hardening — zero-length CDB and short CDB panics fixed; data drain before CSW_FAIL on write-protected and UnitAttention paths 2026-09-09
-- [ ] Password manager state machine — Rust/Embassy port from ~/projects/stm32f746-disc
+- [x] SW3 user button (PB8) — ExtiInput task toggles WP; v0.2 bodge: jumper pins 94–95 on STM32 for testing with Boot0 button 2026-12-27 (commit b6b0022)
+- [x] Password manager state machine — basic flow working on Linux and Windows 2026-12-27
+  - Password-only credentials (no label/username) go directly to PmTypePass (commit aaa0a5a)
+  - 10ms inter-character delay prevents dropped chars on slow hosts (commit 83f7664)
+  - Shift+Pause toggles SCSI serial logging; SCSI log uses dot-compression for repeated opcodes (commits 5ffcb19, 20404bf)
+  - Windows MSC: dirty bit causes mount failure after Linux use; fix with fsck.fat; long-term: clear in firmware at arm time
+  - [ ] quick=N credential slots not yet implemented
+  - [ ] Credential encryption not yet implemented (see DESIGN.md WIP section)
 
 ## v0.2 Status
 
@@ -156,7 +163,9 @@ Pictures/   board photos
   - Known issue: no automount when starting with no card inserted (udisks2 limitation)
 - [x] SD shared access — sd_mgr task, MSC_REQ/MSC_RESP channel 2026-09-09
 - [x] WP enforcement + soft-disconnect — armed/disarmed via Pause, clean host remount 2026-09-09 (commit bbc5895)
-- [ ] Password manager state machine (Rust/Embassy)
+- [x] SW3 user button — PB8 ExtiInput task, WP toggle, v0.2 bodge pins 94–95 2026-12-27
+- [x] Password manager state machine — basic flow working on Linux and Windows 2026-12-27
+- [x] Windows MSC compatibility — both FAT32 partitions mount; dirty bit fix via fsck.fat 2026-12-27
 
 ## Schematic v0.3 Change List
 
